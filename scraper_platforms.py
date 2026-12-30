@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup
 from rich.console import Console
-from matcher import HEADERS, is_entry_level
+from matcher import HEADERS, is_entry_level, stable_id
 
 console = Console()
 
@@ -201,7 +201,7 @@ def fetch_workday(company: str, api_url: str) -> list[dict]:
             location_raw = job.get("locationsText", "")
             jobs.append({
                 "source": "Workday",
-                "id": f"workday_{company}_{hash(title + location_raw)}",
+                "id": f"workday_{company}_{stable_id(external_path or title + location_raw)}",
                 "title": title,
                 "company": company.title(),
                 "location": location_raw,

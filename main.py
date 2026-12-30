@@ -4,6 +4,7 @@ Job Bot
 
 Usage:
   python main.py                   # Full run: scrape → match → apply → email digest
+  python main.py --auto            # Scrape, then fill and submit applications on every platform
   python main.py --dry-run         # See matches without opening any links
   python main.py --scrape-only     # Scrape and save matches.json, stop there
   python main.py --apply-only      # Apply from existing matches.json
@@ -86,6 +87,7 @@ def print_report():
 def main():
     parser = argparse.ArgumentParser(description="Job Bot")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--auto", action="store_true", help="fill and submit forms instead of opening tabs")
     parser.add_argument("--scrape-only", action="store_true")
     parser.add_argument("--apply-only", action="store_true")
     parser.add_argument("--email-only", action="store_true")
@@ -116,6 +118,10 @@ def main():
         jobs = json.loads(MATCHES_FILE.read_text())
         console.print(f"[cyan]Loaded {len(jobs)} matches from matches.json[/cyan]")
         print_matches_table(jobs)
+        if args.auto:
+            from auto_applier import run_auto_apply
+            run_auto_apply(limit=env["apply_limit"], dry_run=args.dry_run or env["dry_run"])
+            return
         from applier import run_applications
         run_applications(jobs, api_key=env["api_key"], limit=env["apply_limit"], dry_run=args.dry_run or env["dry_run"])
         return
@@ -126,6 +132,8 @@ def main():
     from scraper_platforms import scrape_platforms
     jobs = scrape_all()
     jobs += scrape_platforms()
+    from handshake import scrape_handshake
+    jobs += scrape_handshake()
 
     if not jobs:
         console.print("[red]No jobs found. Check your connection.[/red]")
@@ -148,13 +156,17 @@ def main():
     if args.scrape_only:
         return
 
-    from applier import run_applications
-    run_applications(
-        matched,
-        api_key=env["api_key"],
-        limit=env["apply_limit"],
-        dry_run=args.dry_run or env["dry_run"],
-    )
+    if args.auto:
+        from auto_applier import run_auto_apply
+        run_auto_apply(limit=env["apply_limit"], dry_run=args.dry_run or env["dry_run"])
+    else:
+        from applier import run_applications
+        run_applications(
+            matched,
+            api_key=env["api_key"],
+            limit=env["apply_limit"],
+            dry_run=args.dry_run or env["dry_run"],
+        )
 
     # Send notifications after applying
     if not (args.dry_run or env["dry_run"]):

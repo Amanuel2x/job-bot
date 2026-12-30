@@ -3,14 +3,8 @@ AI cover letter generator — uses Claude to write a tailored cover letter for e
 Falls back to a template if no API key is set.
 """
 
-import os
 from profile import PROFILE
-
-try:
-    import anthropic
-    _HAS_ANTHROPIC = True
-except ImportError:
-    _HAS_ANTHROPIC = False
+from resume_ai import _HAS_ANTHROPIC, ask
 
 
 def _pick_best_projects(job: dict) -> list[dict]:
@@ -36,15 +30,15 @@ def generate_cover_letter(job: dict, api_key: str | None = None) -> str:
     )
 
     if api_key and _HAS_ANTHROPIC:
-        return _ai_cover_letter(job, project_bullets, api_key)
-    else:
-        return _template_cover_letter(job, best_projects)
+        try:
+            return _ai_cover_letter(job, project_bullets, api_key)
+        except Exception as e:
+            print(f"  [CLAUDE] Cover letter failed, using the template: {e}")
+    return _template_cover_letter(job, best_projects)
 
 
 def _ai_cover_letter(job: dict, project_bullets: str, api_key: str) -> str:
-    client = anthropic.Anthropic(api_key=api_key)
-
-    prompt = f"""Write a cover letter for a software engineering job. Follow these rules strictly:
+    rules = """Write a cover letter for a software engineering job. Follow these rules strictly:
 
 - Do not use em-dashes or colons
 - Do not overuse adjectives or adverbs — cut them unless they add real information
@@ -53,26 +47,18 @@ def _ai_cover_letter(job: dict, project_bullets: str, api_key: str) -> str:
 - Sound like a real person, not a template
 - 3 short paragraphs, under 250 words total
 - Paragraph 1: Name the company and role directly, give one specific reason you want this particular company
-- Paragraph 2: Reference 2 projects by name, tie specific technical decisions to what the role needs
+- Paragraph 2: Reference 2 projects or jobs from the resume by name, tie specific technical decisions to what the role needs
 - Paragraph 3: Short confident close with availability — no flattery
-- Do not include addresses or formal letter headers, just the body text
+- Do not include addresses or formal letter headers, just the body text"""
 
-Job: {job.get('title', 'Software Engineer Intern')} at {job.get('company', 'the company')}
-Job description: {job.get('description', '')[:600]}
+    user = f"""Job: {job.get('title', 'Software Engineer Intern')} at {job.get('company', 'the company')}
+Job description: {job.get('description', '')[:4000]}
 
-Applicant:
-Name: {PROFILE['name']}
-Skills: {', '.join(list(PROFILE['skills']['languages']) + list(PROFILE['skills']['frameworks'])[:5])}
-Relevant projects:
+Projects that look most relevant:
 {project_bullets}
 """
 
-    message = client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=512,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return message.content[0].text.strip()
+    return ask(rules, user, api_key=api_key)
 
 
 def _template_cover_letter(job: dict, projects: list[dict]) -> str:

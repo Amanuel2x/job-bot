@@ -7,8 +7,13 @@ linkedin_applied.json
 matches.json
 manual_queue.json
 
-# Resume PDF (personal)
+# Resume (personal)
 *.pdf
+*.docx
+
+# Bot browser profiles — hold your login sessions
+.jobbot_chrome_profile/
+.linkedin_chrome_profile/
 
 # Python
 venv/

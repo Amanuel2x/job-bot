@@ -197,6 +197,7 @@ async function saveSettings() {
   console.log("[Popup] Saving settings - keywords:", settings.keywords, "location:", settings.location);
   console.log("[Popup] Raw field values - keywords:", $("#keywords").value, "location:", $("#location").value);
   await chrome.storage.sync.set(settings);
+  await chrome.storage.local.set({ resumeText: $("#resumeText").value.trim() });
   saveStatus.textContent = "Saved!";
   setTimeout(() => {
     saveStatus.textContent = "";
@@ -206,7 +207,66 @@ async function saveSettings() {
 async function loadSettings() {
   const data = await chrome.storage.sync.get(null);
   populateSettings(data);
+  const { resumeText = "" } = await chrome.storage.local.get("resumeText");
+  showResume(resumeText);
 }
+
+/* ───────── Resume ───────── */
+
+function showResume(text, note = "") {
+  $("#resumeText").value = text;
+  $("#resumeStatus").textContent =
+    note || (text ? `Resume loaded (${text.length} characters)` : "No resume added yet");
+}
+
+/** Have Claude transcribe the PDF, so the extension needs no PDF library. */
+async function pdfToText(file) {
+  const apiKey = $("#openaiApiKey").value.trim();
+  if (!apiKey) throw new Error("Add your Anthropic API key first, then choose the PDF again");
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  const resp = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true",
+    },
+    body: JSON.stringify({
+      model: $("#openaiModel").value,
+      max_tokens: 8000,
+      messages: [{
+        role: "user",
+        content: [
+          { type: "document", source: { type: "base64", media_type: "application/pdf", data: dataUrl.split(",")[1] } },
+          { type: "text", text: "Transcribe this resume as plain text, word for word and complete. Output only the transcription." },
+        ],
+      }],
+    }),
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error?.message || `API error ${resp.status}`);
+  if (data.stop_reason !== "end_turn") throw new Error(`Could not read the whole PDF (${data.stop_reason})`);
+  return data.content.filter((b) => b.type === "text").map((b) => b.text).join("").trim();
+}
+
+$("#resumeFile").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  $("#resumeStatus").textContent = "Reading resume...";
+  try {
+    const text = /\.pdf$/i.test(file.name) ? await pdfToText(file) : (await file.text()).trim();
+    await chrome.storage.local.set({ resumeText: text });
+    showResume(text, `${file.name} saved (${text.length} characters). Check it below.`);
+  } catch (err) {
+    $("#resumeStatus").textContent = `Resume not saved: ${err.message}`;
+  }
+});
 
 /* ───────── Bot controls ───────── */
 

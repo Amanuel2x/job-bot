@@ -1,16 +1,25 @@
 """
-Hands-free Selenium applier for Greenhouse and Lever job applications.
-Fills forms automatically, uploads resume, submits, logs results.
+Hands-free Selenium applier.
+Greenhouse and Lever have dedicated fillers; everything else (Handshake, Ashby, Workday,
+company sites...) goes through universal_applier.
 Run this overnight — it will Telegram you when done.
+
+  python auto_applier.py                     # apply to everything in matches.json
+  python auto_applier.py --dry-run           # fill forms, never submit
+  python auto_applier.py --url <job link>    # apply to one job on any site
+  python auto_applier.py --login handshake   # log in once; the session is remembered
 """
 
 from __future__ import annotations
 import json
 import os
 import random
+import sys
 import time
+from collections import Counter
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlparse
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -26,13 +35,8 @@ import requests
 
 load_dotenv()
 
-try:
-    import anthropic
-    _HAS_ANTHROPIC = True
-except ImportError:
-    _HAS_ANTHROPIC = False
-
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+from resume_ai import ai_enabled, answer_fields, best_option, load_resume_text, resume_path
+from universal_applier import apply_on_page, confirmations
 
 # ---------------------------------------------------------------------------
 # Config
@@ -52,7 +56,7 @@ PROFILE = {
     "major": "Computer Science",
     "gpa": "",
     "grad_year": "2026",
-    "resume_path": str(Path(__file__).parent / "Amanuel_Abu_Resume.pdf"),
+    "resume_path": str(resume_path().resolve()),
 }
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -62,6 +66,7 @@ APPLIED_LOG = Path(__file__).parent / "applied.json"
 MATCHES_FILE = Path(__file__).parent / "matches.json"
 
 APPLY_LIMIT = int(os.getenv("APPLY_LIMIT_PER_RUN", "200"))
+DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
 
 
 # ---------------------------------------------------------------------------
@@ -183,52 +188,6 @@ _HANDLED_IDS = {
     "first_name", "last_name", "email", "phone", "candidate-location",
     "school--0", "degree--0", "discipline--0", "end-year--0", "preferred_name",
 }
-
-_APPLICANT_CONTEXT = """
-You are filling out a job application for Amanuel Abu. Here is his info:
-- Full name: Amanuel Abu
-- Email: amanuelalexabu@gmail.com
-- Phone: (669) 292-8473
-- Location: San Francisco, CA 94132
-- University: San Francisco State University (SFSU)
-- Degree: Bachelor of Science in Computer Science
-- GPA: 3.5
-- Graduation: May 2026
-- LinkedIn: https://www.linkedin.com/in/amanuelabu
-- GitHub / Website / Portfolio: https://github.com/amanuel2x
-- Gender: Male
-- Race/Ethnicity: Black or African American
-- Hispanic/Latino: No
-- Sexual Orientation: Straight / Heterosexual
-- Pronouns: He/Him
-- Disability: No
-- Veteran: No, not a protected veteran
-- Work authorization: Yes, authorized to work in the US
-- Visa sponsorship needed: No
-- Available start date: June 2026
-- Willing to relocate: Yes
-- Open to remote: Yes
-- Years of experience: 1 (jobs + projects)
-- How did you hear about us: Company website
-
-Rules:
-- For disability questions: answer "No" (short, will match any "No" option in dropdown).
-- For veteran questions: answer "No" or "I am not a protected veteran".
-- For gender/gender identity: answer "Male".
-- For race/ethnicity questions: answer "Black".
-- For Hispanic/Latino: answer "No".
-- For sexual orientation: answer "Heterosexual".
-- For pronouns: answer "He/Him".
-- For work authorization: answer "Yes".
-- For sponsorship: answer "No".
-- NEVER choose "Decline" or "I don't wish to answer" — always give a real answer.
-- Keep dropdown answers SHORT (1-3 words) so they match the autocomplete filter. For example answer "No" not "No, I do not have a disability and have not had one in the past".
-- For cover letter fields: write 2-3 sentences about being excited to apply and how skills in Python, React, and systems programming align with the role.
-- For salary: "Open to discussion" or the lowest reasonable option if forced.
-- ALWAYS pick a valid option — never leave a required field blank.
-- If a select has options, your answer MUST exactly match one of them (case-insensitive substring match is fine).
-""".strip()
-
 
 def _get_label_for(driver, el) -> str:
     """Find the label text for a form element."""
@@ -382,57 +341,13 @@ def _scan_form_fields(driver) -> list[dict]:
     return fields
 
 
-def _claude_answer_all(fields: list[dict], job_title: str = "", company: str = "") -> dict[str, str]:
+def _claude_answer_all(fields: list[dict], job: dict) -> dict[str, str]:
     """
-    Send ALL form fields to Claude in one call.
+    Send ALL form fields to Claude in one call, with the resume in the system prompt.
     Returns {field_id_or_label: answer_string}
     """
-    if not fields:
-        return {}
-
-    if not _HAS_ANTHROPIC or not ANTHROPIC_API_KEY:
-        return {}
-
-    # Build a structured question list
-    lines = []
-    for i, f in enumerate(fields):
-        opts = f" [options: {' | '.join(f['options'])}]" if f["options"] else ""
-        lines.append(f"{i+1}. [{f['type'].upper()}] {f['label']}{opts}")
-
-    prompt = (
-        f"{_APPLICANT_CONTEXT}\n\n"
-        f"Job: {job_title} at {company}\n\n"
-        f"Fill out these form fields. Reply with a JSON object mapping field number (as string) to the answer.\n"
-        f"For CHECKBOX_GROUP fields, return a comma-separated list of the option(s) to check (e.g. 'None of the above').\n"
-        f"Example: {{\"1\": \"United States\", \"2\": \"Decline to self-identify\", \"3\": \"None of the above\"}}\n\n"
-        f"Fields:\n" + "\n".join(lines)
-    )
-
-    try:
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        msg = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=1024,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = msg.content[0].text.strip()
-        # Extract JSON from the response
-        import re
-        m = re.search(r'\{.*\}', raw, re.DOTALL)
-        if m:
-            answers = json.loads(m.group())
-            # Map back to field label/id
-            result = {}
-            for k, v in answers.items():
-                idx = int(k) - 1
-                if 0 <= idx < len(fields):
-                    f = fields[idx]
-                    result[f["id"] or f["label"]] = str(v)
-            return result
-    except Exception as e:
-        print(f"  [CLAUDE] Error: {e}")
-
-    return {}
+    answers = answer_fields(fields, job)
+    return {fields[i]["id"] or fields[i]["label"]: a for i, a in answers.items()}
 
 
 def _apply_answers(driver, fields: list[dict], answers: dict[str, str]):
@@ -448,34 +363,27 @@ def _apply_answers(driver, fields: list[dict], answers: dict[str, str]):
             driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
             _pause(0.1, 0.3)
             if ftype == "select":
-                sel = Select(el)
-                matched = False
-                for opt in sel.options:
-                    if answer.lower() in opt.text.lower() or opt.text.lower() in answer.lower():
-                        sel.select_by_visible_text(opt.text)
-                        matched = True
-                        break
-                if not matched and f["options"]:
-                    sel.select_by_visible_text(f["options"][0])
+                match = best_option(answer, f["options"])
+                if match is not None:
+                    Select(el).select_by_visible_text(f["options"][match])
             elif ftype == "radio":
                 # Click the radio whose label matches
                 name = f["id"]  # for radio, id = group name
-                for r in driver.find_elements(By.CSS_SELECTOR, f"input[type='radio'][name='{name}']"):
+                radios = driver.find_elements(By.CSS_SELECTOR, f"input[type='radio'][name='{name}']")
+                labels = []
+                for r in radios:
                     lbl = r.get_attribute("aria-label") or r.get_attribute("value") or ""
                     try:
                         lbl = r.find_element(By.XPATH, "following-sibling::label[1]").text.strip() or lbl
                     except Exception:
                         pass
-                    if answer.lower() in lbl.lower() or lbl.lower() in answer.lower():
-                        driver.execute_script("arguments[0].click();", r)
-                        break
-                else:
-                    radios = driver.find_elements(By.CSS_SELECTOR, f"input[type='radio'][name='{name}']")
-                    if radios:
-                        driver.execute_script("arguments[0].click();", radios[0])
+                    labels.append(lbl)
+                match = best_option(answer, labels)
+                if match is not None:
+                    driver.execute_script("arguments[0].click();", radios[match])
             elif ftype == "checkbox_group":
-                # Claude returns comma-separated list of options to check
-                chosen = [c.strip().lower() for c in answer.split(",")]
+                # Claude returns the options to check separated by |
+                chosen = [c.strip().lower() for c in answer.split("|")]
                 for cb in driver.find_elements(By.CSS_SELECTOR, "input[type='checkbox']"):
                     if not cb.is_displayed():
                         continue
@@ -507,7 +415,7 @@ def _apply_answers(driver, fields: list[dict], answers: dict[str, str]):
             print(f"  [FILL] Could not fill '{f['label']}': {e}")
 
 
-def _handle_extra_questions(driver, job_title: str = "", company: str = ""):
+def _handle_extra_questions(driver, job: dict):
     """Scan every unfilled field, send them all to Claude, fill with answers."""
     _pause(0.5, 1.0)
     fields = _scan_form_fields(driver)
@@ -517,7 +425,7 @@ def _handle_extra_questions(driver, job_title: str = "", company: str = ""):
     for f in fields:
         opts = f" [{' | '.join(f['options'][:4])}]" if f["options"] else ""
         print(f"    - {f['label']}{opts}")
-    answers = _claude_answer_all(fields, job_title, company)
+    answers = _claude_answer_all(fields, job)
     print(f"  [CLAUDE] Got {len(answers)} answers")
     _apply_answers(driver, fields, answers)
 
@@ -545,17 +453,22 @@ def _save_applied(data: dict):
     APPLIED_LOG.write_text(json.dumps(data, indent=2))
 
 
+# Finished with these. "unconfirmed" was submitted, so retrying could apply twice.
+DONE_STATUSES = {"applied", "already_applied", "unconfirmed"}
+
+
 def _already_applied(job_id: str, applied: dict) -> bool:
-    return applied.get(job_id, {}).get("status") == "applied"
+    return applied.get(job_id, {}).get("status") in DONE_STATUSES
 
 
-def _log_applied(job: dict, status: str, applied: dict):
+def _log_applied(job: dict, status: str, applied: dict, detail: str = ""):
     applied[job["id"]] = {
         "id": job["id"],
         "title": job.get("title", ""),
         "company": job.get("company", ""),
         "url": job.get("url", ""),
         "status": status,
+        "detail": detail,
         "applied_at": datetime.now().isoformat(),
         "match_score": job.get("match_score", 0),
         "is_bay_area": job.get("is_bay_area", False),
@@ -700,61 +613,27 @@ def _build_claude_questions(questions: list[dict], compliance: list[dict]) -> li
     return to_ask
 
 
-def _claude_answer_greenhouse(to_ask: list[dict], job_title: str, company: str) -> dict[str, str]:
+def _claude_answer_greenhouse(to_ask: list[dict], job: dict) -> dict[str, str]:
     """Send all Greenhouse questions to Claude, get answers back."""
-    if not to_ask or not _HAS_ANTHROPIC or not ANTHROPIC_API_KEY:
-        return {}
-
-    lines = []
-    for i, q in enumerate(to_ask):
-        opts_str = ""
-        if q["options"]:
-            opts_str = " OPTIONS: " + " | ".join(
-                f"\"{o['label']}\" (value={o['value']})" for o in q["options"]
-            )
-        req = " [REQUIRED]" if q["required"] else ""
-        lines.append(f"{i+1}. [{q['type']}] {q['label']}{req}{opts_str}")
-
-    prompt = (
-        f"{_APPLICANT_CONTEXT}\n\n"
-        f"Job: {job_title} at {company}\n\n"
-        f"Answer each form field below. Reply with a JSON object mapping field number (as string) to the answer.\n"
-        f"For SELECT fields with OPTIONS: return the EXACT option label text (not the numeric value). "
-        f"Pick the best matching option.\n"
-        f"For text fields: return the text answer.\n"
-        f"Example: {{\"1\": \"Sept - Dec 2026\", \"2\": \"https://linkedin.com/in/example\", \"3\": \"I don't wish to answer\"}}\n\n"
-        f"Fields:\n" + "\n".join(lines)
-    )
-
-    try:
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        msg = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=1024,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = msg.content[0].text.strip()
-        import re
-        m = re.search(r'\{.*\}', raw, re.DOTALL)
-        if m:
-            answers = json.loads(m.group())
-            result = {}
-            for k, v in answers.items():
-                idx = int(k) - 1
-                if 0 <= idx < len(to_ask):
-                    result[to_ask[idx]["name"]] = str(v)
-            return result
-    except Exception as e:
-        print(f"  [CLAUDE] Error: {e}")
-    return {}
+    fields = [
+        {
+            "type": "checkbox_group" if q["type"] == "multi_value_multi_select" else q["type"],
+            "label": q["label"],
+            "required": q["required"],
+            "options": [o["label"] for o in q["options"]],
+        }
+        for q in to_ask
+    ]
+    return {to_ask[i]["name"]: a for i, a in answer_fields(fields, job).items()}
 
 
-def _fill_greenhouse(driver, job: dict) -> bool:
+def _fill_greenhouse(driver, job: dict, dry_run: bool = False) -> str:
     """Fill a Greenhouse React form — API for questions, Claude for answers, Selenium to fill."""
     p = PROFILE
     url = job.get("apply_url") or job.get("url", "")
     board_token = _greenhouse_board_token(url)
     job_id = _greenhouse_job_id(url)
+    clicked_submit = False
 
     try:
         # Step 1: Fetch exact questions from Greenhouse API (before touching the form)
@@ -770,7 +649,7 @@ def _fill_greenhouse(driver, job: dict) -> bool:
         answers = {}
         if to_ask:
             print(f"  [CLAUDE] Asking about {len(to_ask)} fields...")
-            answers = _claude_answer_greenhouse(to_ask, job.get("title", ""), job.get("company", ""))
+            answers = _claude_answer_greenhouse(to_ask, job)
             print(f"  [CLAUDE] Got {len(answers)} answers")
             # Build lookup: field_name -> {type, options} for filling strategy
             for q in to_ask:
@@ -822,7 +701,7 @@ def _fill_greenhouse(driver, job: dict) -> bool:
                 if q_type == "multi_value_multi_select":
                     # Checkboxes — find by label text and click
                     filled = False
-                    choices = [c.strip().lower() for c in answer.split(",")]
+                    choices = [c.strip().lower() for c in answer.split("|")]
                     for cb in driver.find_elements(By.CSS_SELECTOR, "input[type='checkbox']"):
                         try:
                             if not cb.is_displayed():
@@ -893,11 +772,15 @@ def _fill_greenhouse(driver, job: dict) -> bool:
             # For remaining unknown fields, ask Claude
             if visible_ids:
                 print(f"  [SCAN {scan_pass+1}] Found {len(visible_ids)} new unfilled fields: {visible_ids}")
-                _handle_extra_questions(driver, job.get("title", ""), job.get("company", ""))
+                _handle_extra_questions(driver, job)
                 newly_filled += 1  # assume handle_extra got some
 
             if newly_filled == 0:
                 break  # nothing new to fill
+
+        if dry_run:
+            print("  [DRY RUN] Would submit here")
+            return "dry_run"
 
         # Step 6: Scroll down and submit — try up to 2 times
         for attempt in range(2):
@@ -911,23 +794,22 @@ def _fill_greenhouse(driver, job: dict) -> bool:
                     driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
                     _pause(0.3, 0.6)
                     driver.execute_script("arguments[0].click();", btn)
-                    submitted = True
-                    print(f"  Clicked: '{btn.text.strip()}' (attempt {attempt+1})")
+                    submitted = clicked_submit = True
+                    print(f"  Clicked: '{txt}' (attempt {attempt+1})")
                     break
 
             if not submitted:
                 print(f"  [ERROR] No submit button found")
-                return False
+                return "unconfirmed" if attempt else "failed"
 
             _pause(3.0, 5.0)
 
             try:
-                page_text = driver.find_element(By.TAG_NAME, "body").text.lower()
-                if "thank" in page_text or "confirm" in page_text or "submitted" in page_text or "received" in page_text:
+                if _is_confirmed(driver):
                     print(f"  [CONFIRMED] Application submitted!")
-                    return True
+                    return "applied"
             except Exception:
-                return True  # page changed, probably submitted
+                return "unconfirmed"  # page changed, probably submitted
 
             # If still on form and first attempt, try to fix errors and resubmit
             if attempt == 0:
@@ -941,25 +823,42 @@ def _fill_greenhouse(driver, job: dict) -> bool:
                     except Exception:
                         pass
                 # Try filling any remaining empty required fields
-                _handle_extra_questions(driver, job.get("title", ""), job.get("company", ""))
+                _handle_extra_questions(driver, job)
 
-        return True  # submitted at least once, count it
+        return _status_without_confirmation(driver)
 
     except Exception as e:
         import traceback
         print(f"  Greenhouse fill error: {e}")
         print(f"  {traceback.format_exc().splitlines()[-1]}")
 
-    return False
+    # An error after clicking submit doesn't mean it wasn't sent; retrying could apply twice
+    return "unconfirmed" if clicked_submit else "failed"
+
+
+def _is_confirmed(driver) -> bool:
+    if "/confirmation" in driver.current_url or "/thanks" in driver.current_url:
+        return True
+    return confirmations(driver.find_element(By.TAG_NAME, "body").text) > 0
+
+
+def _status_without_confirmation(driver) -> str:
+    """Submit was clicked but no thank-you text showed. Still seeing the button means it was rejected."""
+    for btn in driver.find_elements(By.CSS_SELECTOR, "button, input[type='submit']"):
+        text = (btn.text or btn.get_attribute("value") or "").strip().lower()
+        if text in ("submit application", "submit") and btn.is_displayed():
+            return "failed"
+    return "unconfirmed"
 
 
 # ---------------------------------------------------------------------------
 # Lever form filler
 # ---------------------------------------------------------------------------
 
-def _fill_lever(driver, job: dict) -> bool:
-    """Fill a Lever application form. Returns True if submitted."""
+def _fill_lever(driver, job: dict, dry_run: bool = False) -> str:
+    """Fill a Lever application form and submit it."""
     p = PROFILE
+    submitted = False
 
     try:
         # If we're on the job description page, click Apply to get to the form
@@ -1011,7 +910,11 @@ def _fill_lever(driver, job: dict) -> bool:
         _pause(0.3, 0.6)
 
         # Handle unexpected/extra questions with Claude
-        _handle_extra_questions(driver, job.get("title", ""), job.get("company", ""))
+        _handle_extra_questions(driver, job)
+
+        if dry_run:
+            print("  [DRY RUN] Would submit here")
+            return "dry_run"
 
         driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
         _pause(1.0, 2.0)
@@ -1028,23 +931,28 @@ def _fill_lever(driver, job: dict) -> bool:
 
         if submitted:
             _pause(2.0, 4.0)
-            return True
+            return "applied" if _is_confirmed(driver) else _status_without_confirmation(driver)
 
     except Exception as e:
         print(f"  Lever fill error: {e}")
 
-    return False
+    return "unconfirmed" if submitted else "failed"
 
 
 # ---------------------------------------------------------------------------
 # Main apply loop
 # ---------------------------------------------------------------------------
 
+CHROME_PROFILE_DIR = Path(__file__).parent / ".jobbot_chrome_profile"
+
+
 def _make_driver():
     from webdriver_manager.chrome import ChromeDriverManager
     from selenium.webdriver.chrome.service import Service
 
     options = Options()
+    # Keeps Handshake/Workday/etc. logins between runs
+    options.add_argument(f"--user-data-dir={CHROME_PROFILE_DIR}")
     options.add_argument("--no-sandbox")
     options.add_argument("--window-size=1280,900")
     options.add_argument("--disable-blink-features=AutomationControlled")
@@ -1069,44 +977,31 @@ def _make_driver():
     return driver
 
 
-# Companies with custom portals that can't be auto-filled
-SKIP_COMPANIES = {
-    "google", "alphabet", "microsoft", "apple", "meta", "amazon",
-    "adobe", "notion", "salesforce", "oracle", "ibm",
-    "boeing", "raytheon", "qualcomm", "nvidia", "intel",
+# LinkedIn has its own bot (linkedin_applier.py). Add more in .env: SKIP_DOMAINS=foo.com,bar.com
+SKIP_DOMAINS = {"linkedin.com"} | {
+    d.strip().lower() for d in os.getenv("SKIP_DOMAINS", "").split(",") if d.strip()
 }
 
-SKIP_DOMAINS = {
-    "figma.com", "notion.so", "ashbyhq.com", "adobe.com",
-    "myworkdayjobs.com", "taleo.net", "icims.com", "successfactors.com",
-    "jobvite.com", "smartrecruiters.com", "workable.com",
-    "careers.google.com", "google.com/about/careers", "google.com",
-    "amazon.jobs", "microsoft.com", "meta.com", "apple.com",
-    "accounts.google.com", "linkedin.com",
-}
+# Only apply to jobs whose title contains one of these. "*" applies to every match.
+TITLE_KEYWORDS = [k.strip().lower() for k in os.getenv("TITLE_KEYWORDS", "intern").split(",") if k.strip()]
 
 
 def _is_skippable(url: str) -> bool:
-    return any(d in url.lower() for d in SKIP_DOMAINS)
+    host = urlparse(url).netloc.lower()
+    return any(host == d or host.endswith("." + d) for d in SKIP_DOMAINS)
 
 
-def apply_to_job(driver, job: dict) -> str:
-    """Returns: 'applied', 'skipped', 'failed'"""
+def apply_to_job(driver, job: dict, dry_run: bool = False) -> tuple[str, str]:
+    """Returns (status, detail). See universal_applier.apply_on_page for the statuses, plus 'skipped'."""
     url = job.get("apply_url") or job.get("url", "")
-    source = job.get("source", "")
     title = job.get("title", "")
     company = job.get("company", "")
 
     if not url:
-        return "skipped"
+        return "skipped", "no url"
 
     if _is_skippable(url):
-        print(f"  Skipping custom portal: {company}")
-        return "skipped"
-
-    if any(s in company.lower() for s in SKIP_COMPANIES):
-        print(f"  Skipping known custom portal company: {company}")
-        return "skipped"
+        return "skipped", "skipped domain"
 
     print(f"\n  Applying: {company} — {title}")
     print(f"  URL: {url}")
@@ -1140,50 +1035,73 @@ def apply_to_job(driver, job: dict) -> str:
 
         current = driver.current_url.lower()
 
-        if _is_skippable(current) or "accounts.google.com" in current:
-            print(f"  [SKIP] Redirected to login/custom portal: {current[:60]}")
-            driver.get("about:blank")
-            return "skipped"
+        if _is_skippable(current):
+            print(f"  [SKIP] Redirected to {current[:60]}")
+            return "skipped", "redirected to a skipped domain"
 
-        _dismiss_popups(driver)
-        _pause(0.5, 1.0)
-
-        if "greenhouse.io" in current:
+        host = urlparse(current).netloc
+        detail = ""
+        if host.endswith("greenhouse.io"):
             print(f"  [GREENHOUSE] Filling form...")
-            success = _fill_greenhouse(driver, job)
-        elif "lever.co" in current:
+            _dismiss_popups(driver)
+            status = _fill_greenhouse(driver, job, dry_run)
+        elif host.endswith("lever.co"):
             print(f"  [LEVER] Filling form...")
-            success = _fill_lever(driver, job)
+            _dismiss_popups(driver)
+            status = _fill_lever(driver, job, dry_run)
         else:
-            print(f"  [UNKNOWN] Trying generic fill on: {current[:60]}")
-            success = _fill_greenhouse(driver, job)
-            if not success:
-                success = _fill_lever(driver, job)
+            status, detail = apply_on_page(driver, job, PROFILE, dry_run)
 
-        status = "applied" if success else "failed"
-        print(f"  [RESULT] {status.upper()}")
-        return status
+        print(f"  [RESULT] {status.upper()} {detail}")
+        return status, detail
 
     except Exception as e:
         import traceback
         print(f"  [ERROR] {company} — {type(e).__name__}: {e}")
         print(f"  [TRACE] {traceback.format_exc().splitlines()[-1]}")
-        return "failed"
+        return "failed", type(e).__name__
 
 
-def run_auto_apply(limit: int = APPLY_LIMIT):
+def _check_setup() -> bool:
+    """Stop early rather than send applications without a resume or with blank answers."""
+    try:
+        text = load_resume_text()
+    except (FileNotFoundError, ValueError) as e:
+        print(f"[ERROR] {e}")
+        return False
+    print(f"Resume: {resume_path().name} ({len(text)} characters) added to the AI system prompt")
+    if not ai_enabled():
+        print("[WARN] ANTHROPIC_API_KEY is not set. Only contact details can be filled in, so most "
+              "applications will be left for you to finish.")
+    return True
+
+
+def _close_extra_tabs(driver):
+    """Forms often open in new tabs; go back to a single one between jobs."""
+    first, *rest = driver.window_handles
+    for handle in rest:
+        driver.switch_to.window(handle)
+        driver.close()
+    driver.switch_to.window(first)
+
+
+def _url_key(url: str) -> str:
+    return url.split("#")[0].rstrip("/").lower()
+
+
+def run_auto_apply(limit: int = APPLY_LIMIT, dry_run: bool = DRY_RUN):
     if not MATCHES_FILE.exists():
         print("No matches.json found. Run main.py --scrape-only first.")
         return
 
+    if not _check_setup():
+        return
+
     jobs = json.loads(MATCHES_FILE.read_text())
     applied = _load_applied()
-
-    # Only use direct Greenhouse/Lever jobs — SimplifyJobs URLs too often hit Workday/custom portals
-    def _is_direct_ats(job):
-        """Only accept jobs whose URL goes directly to greenhouse.io or lever.co."""
-        url = (job.get("apply_url") or job.get("url", "")).lower()
-        return "greenhouse.io/" in url or "lever.co/" in url
+    done_urls = {
+        _url_key(e.get("url", "")) for i, e in applied.items() if _already_applied(i, applied)
+    }
 
     MAX_PER_COMPANY = 3
 
@@ -1194,27 +1112,26 @@ def run_auto_apply(limit: int = APPLY_LIMIT):
             c = entry.get("company", "").lower()
             company_counts[c] = company_counts.get(c, 0) + 1
 
-    def _is_intern_role(job):
-        """Only apply to job roles."""
+    def _wanted_title(job):
         title = job.get("title", "").lower()
-        return "intern" in title
+        return "*" in TITLE_KEYWORDS or any(k in title for k in TITLE_KEYWORDS)
 
     eligible = [
         j for j in jobs
-        if j.get("source") in ("Greenhouse", "Lever")
-        and _is_direct_ats(j)
-        and _is_intern_role(j)
+        if not _is_skippable(j.get("apply_url") or j.get("url", ""))
+        and _wanted_title(j)
         and not _already_applied(j["id"], applied)
+        and _url_key(j.get("url", "")) not in done_urls
         and company_counts.get(j.get("company", "").lower(), 0) < MAX_PER_COMPANY
     ]
 
-    print(f"\nEligible for auto-apply: {len(eligible)} (Greenhouse + Lever, max {MAX_PER_COMPANY}/company)")
+    print(f"\nEligible for auto-apply: {len(eligible)} (all platforms, max {MAX_PER_COMPANY}/company)")
     print(f"Limit: {limit}\n")
 
     _telegram(f"Job bot starting. {len(eligible)} eligible applications queued.")
 
     driver = _make_driver()
-    counts = {"applied": 0, "failed": 0, "skipped": 0}
+    counts = Counter()
 
     try:
         for i, job in enumerate(eligible[:limit]):
@@ -1238,12 +1155,17 @@ def run_auto_apply(limit: int = APPLY_LIMIT):
                     pass
                 driver = _make_driver()
 
-            status = apply_to_job(driver, job)
-            if status == "applied":
+            status, detail = apply_to_job(driver, job, dry_run)
+            if status in ("applied", "unconfirmed"):
                 company_counts[company_key] = company_counts.get(company_key, 0) + 1
             counts[status] += 1
-            _log_applied(job, status, applied)
-            _save_applied(applied)
+            if status != "dry_run":
+                _log_applied(job, status, applied, detail)
+                _save_applied(applied)
+            try:
+                _close_extra_tabs(driver)
+            except Exception:
+                pass  # Chrome died; it is restarted before the next job
 
             print(f"  [{status.upper()}] ({counts['applied']} done, {counts['failed']} failed, {counts['skipped']} skipped)")
 
@@ -1267,13 +1189,67 @@ def run_auto_apply(limit: int = APPLY_LIMIT):
         summary = (
             f"Run complete.\n"
             f"Applied: <b>{counts['applied']}</b>\n"
+            f"Submitted but not confirmed: {counts['unconfirmed']}\n"
+            f"Needs you (login, captcha, unanswered question): {counts['needs_human']}\n"
             f"Failed: {counts['failed']}\n"
             f"Skipped: {counts['skipped']}\n"
+            + (f"Dry run, not submitted: {counts['dry_run']}\n" if dry_run else "") +
             f"Check applied.json for the full log."
         )
         print(f"\n{summary}")
         _telegram(summary)
 
 
+def apply_to_url(url: str, dry_run: bool = False):
+    """Apply to a single job link on any site."""
+    if not _check_setup():
+        return
+    applied = _load_applied()
+    if any(_url_key(e.get("url", "")) == _url_key(url) for i, e in applied.items() if _already_applied(i, applied)):
+        print("Already applied to this job.")
+        return
+    driver = _make_driver()
+    try:
+        driver.get(url)
+        _pause(2.0, 3.0)
+        job = {
+            "id": url, "url": url, "title": driver.title, "company": urlparse(url).netloc,
+            "description": driver.find_element(By.TAG_NAME, "body").text[:5000],
+        }
+        status, detail = apply_to_job(driver, job, dry_run)
+        if status != "dry_run":
+            _log_applied(job, status, applied, detail)
+            _save_applied(applied)
+        if status in ("dry_run", "needs_human") and sys.stdin.isatty():
+            input("Check the form in Chrome, then press Enter to close it.")
+    finally:
+        driver.quit()
+
+
+def login_to(site: str):
+    """Open a site so you can log in; the session stays in the bot's Chrome profile."""
+    driver = _make_driver()
+    try:
+        if site == "handshake":
+            from handshake import login
+            print("Logged in to Handshake." if login(driver) else "Not logged in.")
+        else:
+            driver.get(site)
+            input("Log in in the Chrome window, then press Enter here.")
+    finally:
+        driver.quit()
+
+
 if __name__ == "__main__":
-    run_auto_apply()
+    import argparse
+    parser = argparse.ArgumentParser(description="Hands-free job applier")
+    parser.add_argument("--dry-run", action="store_true", help="fill forms but never submit")
+    parser.add_argument("--url", help="apply to this one job")
+    parser.add_argument("--login", metavar="SITE", help="'handshake' or any URL")
+    args = parser.parse_args()
+    if args.login:
+        login_to(args.login)
+    elif args.url:
+        apply_to_url(args.url, dry_run=args.dry_run or DRY_RUN)
+    else:
+        run_auto_apply(dry_run=args.dry_run or DRY_RUN)

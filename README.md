@@ -36,8 +36,8 @@ Open `.env` and fill in:
 | `EMAIL` | Your email |
 | `PHONE` | Your phone number |
 | `LINKEDIN` | Your LinkedIn URL |
-| `RESUME_PATH` | Path to your resume PDF (default: `./resume.pdf`) |
-| `ANTHROPIC_API_KEY` | (Optional) Claude API key for AI cover letters — get one at [console.anthropic.com](https://console.anthropic.com) |
+| `RESUME_PATH` | Path to your resume: PDF, DOCX, TXT or MD (default: `./resume.pdf`) |
+| `ANTHROPIC_API_KEY` | Claude API key for answering application questions and writing cover letters — get one at [console.anthropic.com](https://console.anthropic.com) |
 | `TELEGRAM_BOT_TOKEN` | (Optional) Telegram bot token for run notifications |
 | `TELEGRAM_CHAT_ID` | (Optional) Your Telegram chat ID |
 | `MIN_MATCH_SCORE` | Minimum score to apply — 25 = broad, 40 = focused |
@@ -86,6 +86,50 @@ python main.py --report
 
 ---
 
+## Auto-apply on Handshake and other platforms
+
+This fills in and submits applications itself, instead of opening tabs for you.
+
+```bash
+# 1. Log in to Handshake once, through your school. The bot's Chrome remembers it.
+python auto_applier.py --login handshake
+
+# 2. Try one job without submitting, from any site
+python auto_applier.py --url "https://app.joinhandshake.com/jobs/123456" --dry-run
+
+# 3. Full run: scrape everything including Handshake, then apply
+python main.py --auto --dry-run     # fill the forms but don't submit
+python main.py --auto
+```
+
+`python run_overnight.py` does the same and reuses `matches.json` if it is under 12 hours old.
+
+**How your resume is used.** The bot reads the text of `RESUME_PATH` and puts all of it in the
+system prompt of every Claude request, so form answers and cover letters come from it. The file
+itself is uploaded to each application. Claude is told never to invent experience, and to leave a
+question blank when neither your resume nor your `.env` details answer it.
+
+**Which sites.** Greenhouse and Lever have dedicated fillers. All other sites go through
+`universal_applier.py`, which reads the labels and buttons on the page, so it isn't tied to
+particular sites. LinkedIn uses `linkedin_applier.py` or the Chrome extension.
+
+**What still needs you.** The bot doesn't solve captchas or create accounts (Workday wants one per
+company). It waits `HUMAN_WAIT_SECONDS` for you to do that in the Chrome window, then moves on.
+Each job ends with a status in `applied.json`:
+
+| Status | Meaning |
+|--------|---------|
+| `applied` | Submitted, and the site showed a confirmation |
+| `unconfirmed` | Submitted, but no confirmation was seen. Not retried, so check it |
+| `needs_human` | Login, captcha or a question it couldn't answer; `detail` says which. Retried next run |
+| `failed` | No usable form found, or the site rejected it. Retried next run |
+
+**Account risk.** Handshake, LinkedIn and many job sites restrict automated use, and can suspend
+accounts for it. Your Handshake account belongs to your school login, so keep
+`APPLY_LIMIT_PER_RUN` modest.
+
+---
+
 ## Chrome Extension Setup
 
 The extension handles LinkedIn Easy Apply forms — it clicks through multi-step applications, fills in your answers, and submits automatically.
@@ -121,6 +165,7 @@ Click the extension icon to open the settings panel. Key tabs:
 
 **Advanced tab**
 - Enable **AI Form Filling** and paste your Anthropic API key to let Claude answer unknown questions
+- Choose your **Resume** file; its text goes into the system prompt for every answer
 - Set your profile context in the text box so the AI has accurate info
 - Enable **Dry Run** to simulate without submitting (good for testing)
 - Set **Max Applications Per Run** to cap how many it submits
@@ -163,6 +208,9 @@ Results are logged in the **Results tab** and can be exported as CSV or JSON.
 
 | File | Purpose |
 |------|---------|
+| `resume_ai.py` | Reads your resume and builds the system prompt for every Claude request |
+| `universal_applier.py` | Fills application forms on any site |
+| `handshake.py` | Handshake login and job search |
 | `profile.py` | Your skills, projects, preferences — edit this |
 | `.env` | Personal info + API keys — never committed |
 | `matches.json` | Latest scored job listings |

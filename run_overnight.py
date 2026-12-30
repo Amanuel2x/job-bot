@@ -42,6 +42,8 @@ def main():
         from scraper_platforms import scrape_platforms
         jobs = scrape_all()
         jobs += scrape_platforms()
+        from handshake import scrape_handshake
+        jobs += scrape_handshake()
 
         if not jobs:
             console.print("[red]No jobs found. Check your connection.[/red]")

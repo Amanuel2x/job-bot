@@ -4,6 +4,7 @@ Also filters for housing/stipend and Bay Area local preferences.
 """
 
 from __future__ import annotations
+import hashlib
 from profile import PROFILE
 
 prefs = PROFILE["preferences"]
@@ -66,6 +67,11 @@ HEADERS = {
 }
 
 
+def stable_id(text: str) -> str:
+    """Same id on every run (unlike hash()), so applied.json can recognise a job later."""
+    return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
 def is_entry_level(title: str) -> bool:
     """Returns False for senior/staff/manager/degree-required roles."""
     t = title.lower()
@@ -112,6 +118,8 @@ def is_major_city_with_stipend(job: dict) -> bool:
 
 
 def passes_location_filter(job: dict) -> bool:
+    if job.get("source") == "Handshake" and not job.get("location"):
+        return True  # couldn't read the location; don't drop the job for that
     return (
         is_bay_area(job)
         or is_remote(job)
@@ -147,7 +155,7 @@ def score_job(job: dict) -> tuple[int, list[str]]:
         elif "intern" in title:
             score += 10
             reasons.append("Intern role")
-        elif source in ("SimplifyJobs", "NewGrad") and any(w in title for w in ["software", "engineer", "developer", "swe", "backend", "frontend", "fullstack", "full stack", "python", "data"]):
+        elif source in ("SimplifyJobs", "NewGrad", "Handshake") and any(w in title for w in ["software", "engineer", "developer", "swe", "backend", "frontend", "fullstack", "full stack", "python", "data"]):
             score += 25
             reasons.append(f"SWE role: '{job.get('title', '')[:40]}'")
         elif source in ("SimplifyJobs", "NewGrad"):

@@ -212,6 +212,12 @@ Salary expectations: 100000"></textarea>
           </select>
         </div>
         <div class="field">
+          <label for="resumeFile">Resume <small>(PDF, .txt or .md; the AI reads it before every answer)</small></label>
+          <input type="file" id="resumeFile" accept=".pdf,.txt,.md">
+          <small id="resumeStatus">No resume added yet</small>
+          <textarea id="resumeText" rows="6" placeholder="Your resume's text appears here. You can also paste it."></textarea>
+        </div>
+        <div class="field">
           <label for="aiResumeContext">Your Profile Context <small>(AI uses this to answer questions)</small></label>
           <textarea id="aiResumeContext" rows="6" placeholder="Paste your profile context here">Name: Amanuel Abu
 Email: amanuelalexabu@gmail.com

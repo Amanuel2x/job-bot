@@ -503,13 +503,16 @@ function TAB_handleFormStep(settings) {
  * Runs in the service worker (has fetch access).
  */
 async function askOpenAI(apiKey, model, resumeContext, question, fieldType, options) {
-  const systemPrompt = `You are filling out a job application form on LinkedIn. Answer the question based on the applicant's profile below. Rules:
+  // Uploaded in the popup's Advanced tab. In storage.local because sync allows only 8 KB per item.
+  const { resumeText = "" } = await chrome.storage.local.get("resumeText");
+  const systemPrompt = `You are filling out a job application form on LinkedIn. Answer the question based on the applicant's resume and profile below. Rules:
 - Be concise and direct
 - For text fields: give ONLY the answer, no explanation
 - For radio/select fields: respond with EXACTLY one of the provided options
 - For numeric fields: respond with ONLY a number
-- If the question asks about years of experience with a specific skill, give a number
-- If you don't know, make a reasonable professional answer
+- If the question asks about years of experience with a specific skill, give a number based on the resume (0 if it isn't there)
+- The resume is the source of truth for education, jobs, projects and skills. Never invent experience
+- If neither the resume nor the profile supports a truthful answer, reply with exactly UNKNOWN
 - Never say "I" - answer as if you are the applicant
 - For disability: No
 - For veteran: No
@@ -522,8 +525,13 @@ async function askOpenAI(apiKey, model, resumeContext, question, fieldType, opti
 - NEVER choose "Decline" or "Prefer not to say" - always give a real answer
 - Keep dropdown answers SHORT (1-3 words)
 
-Applicant profile:
-${resumeContext}`;
+<resume>
+${resumeText || "(not uploaded)"}
+</resume>
+
+<applicant_profile>
+${resumeContext}
+</applicant_profile>`;
 
   const userMsg = `Question: "${question}"
 Field type: ${fieldType}${options && options.length > 0 ? "\nOptions: " + options.join(", ") : ""}
@@ -539,8 +547,8 @@ Answer:`;
         "anthropic-dangerous-direct-browser-access": "true",
       },
       body: JSON.stringify({
-        model: "claude-haiku-4-5-20251001",
-        max_tokens: 150,
+        model: model || "claude-haiku-4-5-20251001",
+        max_tokens: 1000,
         system: systemPrompt,
         messages: [
           { role: "user", content: userMsg },
@@ -555,7 +563,8 @@ Answer:`;
     }
 
     const data = await resp.json();
-    const answer = data.content?.[0]?.text?.trim();
+    const answer = data.content?.find((b) => b.type === "text")?.text?.trim();
+    if (!answer || answer === "UNKNOWN") return null;
     console.log("[Bot] AI answer for '" + question.substring(0, 50) + "':", answer);
     return answer;
   } catch (e) {

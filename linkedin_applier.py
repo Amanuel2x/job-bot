@@ -29,13 +29,8 @@ import requests
 
 load_dotenv()
 
-try:
-    import anthropic
-    _HAS_ANTHROPIC = True
-except ImportError:
-    _HAS_ANTHROPIC = False
+from resume_ai import answer_fields, best_option, resume_path
 
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -57,7 +52,7 @@ PROFILE = {
     "major": "Computer Science",
     "gpa": "3.5",
     "grad_year": "2026",
-    "resume_path": str(Path(__file__).parent / "Amanuel_Abu_Resume.pdf"),
+    "resume_path": str(resume_path().resolve()),
 }
 
 APPLIED_LOG = Path(__file__).parent / "linkedin_applied.json"
@@ -92,30 +87,6 @@ SEARCH_LOCATIONS = [
 MAX_APPLICATIONS = int(os.getenv("LINKEDIN_APPLY_LIMIT", "100"))
 MAX_PER_COMPANY = 3
 
-# Applicant context for Claude
-_APPLICANT_CONTEXT = """
-You are filling out a LinkedIn Easy Apply job application for Amanuel Abu:
-- CS student at San Francisco State University, graduating May 2026
-- Location: San Francisco, CA
-- Phone: (669) 292-8473
-- Email: amanuelalexabu@gmail.com
-- GitHub: https://github.com/amanuel2x
-- LinkedIn: https://www.linkedin.com/in/amanuelabu
-- Gender: Male | Race: Black or African American | Not Hispanic/Latino
-- Disability: No | Veteran: No | Sexual Orientation: Heterosexual | Pronouns: He/Him
-- Work authorization: Yes | Sponsorship needed: No
-- Available: June 2026 | Willing to relocate: Yes | Open to remote: Yes
-- Years of experience: 1 | GPA: 3.5
-
-Rules:
-- Keep answers SHORT (1-3 words for dropdowns).
-- For Yes/No questions about authorization: Yes. Sponsorship: No.
-- For experience/years: 1 or 0.
-- For salary: leave blank or say "Open".
-- For start date: June 2026.
-- NEVER choose "Decline" — always give a real answer.
-""".strip()
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -149,26 +120,9 @@ def _save_applied(data: dict):
 
 
 def _ask_claude(question: str, options: list[str] = None) -> str:
-    """Ask Claude to answer a form question."""
-    if not _HAS_ANTHROPIC or not ANTHROPIC_API_KEY:
-        return options[0] if options else "Yes"
-
-    opts_text = f"\nOptions: {', '.join(options)}" if options else ""
-    prompt = (
-        f"{_APPLICANT_CONTEXT}\n\n"
-        f"Answer this form question. Reply with ONLY the answer, nothing else.{opts_text}\n\n"
-        f"Question: {question}"
-    )
-    try:
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        msg = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=64,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return msg.content[0].text.strip()
-    except Exception:
-        return options[0] if options else "Yes"
+    """Answer a form question from the resume. Empty string if Claude can't."""
+    field = {"type": "select" if options else "text", "label": question, "options": options or []}
+    return answer_fields([field], {}).get(0, "")
 
 
 # ---------------------------------------------------------------------------
@@ -348,14 +302,9 @@ def _fill_form_fields(driver, modal):
                 answer = _ask_claude(label, options)
 
             if answer:
-                for opt in sel.options:
-                    if answer.lower() in opt.text.lower():
-                        sel.select_by_visible_text(opt.text)
-                        break
-                else:
-                    # Fallback: first non-empty option
-                    if len(sel.options) > 1:
-                        sel.select_by_index(1)
+                match = best_option(answer, options)
+                if match is not None:
+                    sel.select_by_visible_text(options[match])
             _pause(0.2, 0.4)
         except Exception:
             continue

@@ -7,7 +7,7 @@ import requests
 import time
 from bs4 import BeautifulSoup
 from rich.console import Console
-from matcher import HEADERS, is_entry_level
+from matcher import HEADERS, is_entry_level, stable_id
 
 console = Console()
 
@@ -94,7 +94,7 @@ def fetch_linkedin_jobs(keywords: str = "software engineer job", location: str =
                 loc_text = location_el.get_text(strip=True) if location_el else location
                 jobs.append({
                     "source": "LinkedIn",
-                    "id": f"linkedin_{hash(job_url)}",
+                    "id": f"linkedin_{stable_id(job_url)}",
                     "title": title_el.get_text(strip=True),
                     "company": company_el.get_text(strip=True) if company_el else "",
                     "location": loc_text,
@@ -136,7 +136,7 @@ def fetch_wellfound_jobs() -> list[dict]:
                 job_url = f"https://wellfound.com{href}" if href.startswith("/") else href
                 jobs.append({
                     "source": "Wellfound",
-                    "id": f"wellfound_{hash(job_url)}",
+                    "id": f"wellfound_{stable_id(job_url)}",
                     "title": title_el.get_text(strip=True),
                     "company": company_el.get_text(strip=True) if company_el else "",
                     "location": location_el.get_text(strip=True) if location_el else "Remote",
