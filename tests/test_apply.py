@@ -329,6 +329,32 @@ def test_muse_and_adzuna_listings(monkeypatch, capsys):
     assert "SECRETKEY" not in capsys.readouterr().out
 
 
+def test_workday_search(monkeypatch, capsys):
+    import scraper_platforms as sp
+    calls = []
+
+    class Reply:
+        def __init__(self, status): self.status = status
+        def raise_for_status(self):
+            if self.status != 200: raise sp.requests.HTTPError(f"{self.status} Not Found")
+        def json(self):
+            return {"jobPostings": [
+                {"title": "Barista", "externalPath": "/job/Oakland/Barista_R1", "locationsText": "Oakland, CA"},
+                {"title": "Senior Barista", "externalPath": "/job/Oakland/Senior_R2", "locationsText": "Oakland, CA"}]}
+
+    def post(url, json, headers, timeout):
+        calls.append((url, json["searchText"]))
+        return Reply(404 if "boeing" in url else 200)
+
+    monkeypatch.setattr(sp.requests, "post", post)
+    jobs = {j["company"]: j for j in sp.fetch_all_workday()}
+    assert set(jobs) == {"Nvidia", "Salesforce", "Adobe", "RTX"}  # one per company, though two searches found it
+    assert ("https://nvidia.wd5.myworkdayjobs.com/wday/cxs/nvidia/NVIDIAExternalCareerSite/jobs", "barista") in calls
+    assert jobs["Nvidia"]["title"] == "Barista"
+    assert jobs["Nvidia"]["apply_url"] == "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite/job/Oakland/Barista_R1"
+    assert "Workday Boeing failed: 404" in capsys.readouterr().out
+
+
 # --- applying ----------------------------------------------------------------
 
 def test_handshake_search_then_apply(driver, site):

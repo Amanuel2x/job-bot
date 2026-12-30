@@ -79,18 +79,16 @@ LEVER_COMPANIES = [
     ("figma", "Figma"),
 ]
 
+# (name, host, tenant, site). From a Workday careers page address:
+# https://{host}.myworkdayjobs.com/{site}, where the tenant is normally the first part of the host
 WORKDAY_COMPANIES = [
-    ("raytheon", "https://globalhr.wd5.myworkdayjobs.com/wday/cxs/REC_RTX_Ext_Gateway/jobs"),
-    ("amazon", "https://amazon.jobs/en/search.json"),
-    ("microsoft", "https://gdc.taleo.net/careersection/10000/jobsearch.ftl"),
-    ("nvidia", "https://nvidia.wd5.myworkdayjobs.com/wday/cxs/NVIDIAExternalCareerSite/jobs"),
-    ("apple", "https://jobs.apple.com/api/role/search"),
-    ("meta", "https://www.metacareers.com/graphql"),
-    ("salesforce", "https://salesforce.wd12.myworkdayjobs.com/wday/cxs/External_Career_Site/jobs"),
-    ("adobe", "https://adobe.wd5.myworkdayjobs.com/wday/cxs/external_experienced/jobs"),
-    ("qualcomm", "https://qualcomm.wd5.myworkdayjobs.com/wday/cxs/External/jobs"),
-    ("boeing", "https://boeing.wd1.myworkdayjobs.com/wday/cxs/EXTERNAL_CAREERS/jobs"),
+    ("Nvidia", "nvidia.wd5", "nvidia", "NVIDIAExternalCareerSite"),
+    ("Salesforce", "salesforce.wd12", "salesforce", "External_Career_Site"),
+    ("Adobe", "adobe.wd5", "adobe", "external_experienced"),
+    ("Boeing", "boeing.wd1", "boeing", "EXTERNAL_CAREERS"),
+    ("RTX", "globalhr.wd5", "globalhr", "REC_RTX_Ext_Gateway"),
 ]
+
 
 def fetch_greenhouse(company_slug: str, company_name: str) -> list[dict]:
     url = f"https://boards-api.greenhouse.io/v1/boards/{company_slug}/jobs?content=true"
@@ -157,50 +155,49 @@ def fetch_lever(company_slug: str, company_name: str) -> list[dict]:
         return []
 
 
-def fetch_workday(company: str, api_url: str) -> list[dict]:
+def fetch_workday(company: str, host: str, tenant: str, site: str) -> list[dict]:
     jobs = {}
     for query in search_plan()["queries"][:4]:
-        for job in _search_workday(company, api_url, query):
-            jobs[job["id"]] = job
+        try:
+            for job in _search_workday(company, host, tenant, site, query):
+                jobs[job["id"]] = job
+        except Exception as e:
+            console.print(f"[red]Workday {company} failed: {e}[/red]")
+            break
     return list(jobs.values())
 
 
-def _search_workday(company: str, api_url: str, query: str) -> list[dict]:
-    payload = {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": query}
-    try:
-        r = requests.post(api_url, json=payload, headers={
-            **HEADERS,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }, timeout=15)
-        if r.status_code != 200:
-            return []
-        jobs = []
-        for job in r.json().get("jobPostings", []):
-            title = job.get("title", "")
-            if not right_level(title):
-                continue
-            external_path = job.get("externalPath", "")
-            base = api_url.split("/wday/")[0] if "/wday/" in api_url else ""
-            apply_url = f"{base}{external_path}" if external_path else ""
-            location_raw = job.get("locationsText", "")
-            jobs.append({
-                "source": "Workday",
-                "id": f"workday_{company}_{stable_id(external_path or title + location_raw)}",
-                "title": title,
-                "company": company.title(),
-                "location": location_raw,
-                "url": apply_url,
-                "date_posted": job.get("postedOn", ""),
-                "description": job.get("jobDescription", "")[:4000],
-                "apply_url": apply_url,
-                "is_remote": "remote" in location_raw.lower(),
-                "sponsorship": "",
-                "terms": [],
-            })
-        return jobs
-    except Exception:
-        return []
+def _search_workday(company: str, host: str, tenant: str, site: str, query: str) -> list[dict]:
+    base = f"https://{host}.myworkdayjobs.com"
+    r = requests.post(
+        f"{base}/wday/cxs/{tenant}/{site}/jobs",
+        json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": query},
+        headers={**HEADERS, "Accept": "application/json"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    jobs = []
+    for job in r.json().get("jobPostings", []):
+        title, path = job.get("title", ""), job.get("externalPath", "")
+        if not path or not right_level(title):
+            continue
+        location = job.get("locationsText", "")
+        apply_url = f"{base}/{site}{path}"
+        jobs.append({
+            "source": "Workday",
+            "id": f"workday_{tenant}_{stable_id(path)}",
+            "title": title,
+            "company": company,
+            "location": location,
+            "url": apply_url,
+            "date_posted": job.get("postedOn", ""),
+            "description": "",  # search results don't include it
+            "apply_url": apply_url,
+            "is_remote": "remote" in location.lower(),
+            "sponsorship": "",
+            "terms": [],
+        })
+    return jobs
 
 
 def _fetch_parallel(fetch_fn, companies: list, workers: int = 8) -> list[dict]:
@@ -230,7 +227,7 @@ def fetch_all_workday() -> list[dict]:
     console.print("[cyan]Fetching Workday companies...[/cyan]")
     jobs = []
     with ThreadPoolExecutor(max_workers=5) as pool:
-        futures = {pool.submit(fetch_workday, company, url): company for company, url in WORKDAY_COMPANIES}
+        futures = {pool.submit(fetch_workday, *entry): entry[0] for entry in WORKDAY_COMPANIES}
         for future in as_completed(futures):
             jobs.extend(future.result())
     console.print(f"[green]Workday: {len(jobs)} listings[/green]")
