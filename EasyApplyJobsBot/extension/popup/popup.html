@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LinkedIn Easy Apply Bot</title>
+  <title>Easy Apply Bot</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <div class="container">
     <header>
-      <h1>LinkedIn Easy Apply Bot</h1>
+      <h1>Easy Apply Bot</h1>
       <div id="statusBadge" class="badge badge-stopped">Stopped</div>
     </header>
 
@@ -18,6 +18,7 @@
       <button id="btnStart" class="btn btn-primary">Start</button>
       <button id="btnPause" class="btn btn-warning" disabled>Pause</button>
       <button id="btnStop" class="btn btn-danger" disabled>Stop</button>
+      <button id="btnApplyPage" class="btn btn-primary" title="Apply to the job open in this tab">Apply to This Page</button>
     </div>
 
     <!-- Live Stats -->
@@ -29,26 +30,108 @@
       <div class="stat"><span class="stat-label">Cannot Apply</span><span id="statCannot" class="stat-value">0</span></div>
       <div class="stat"><span class="stat-label">Skipped</span><span id="statSkipped" class="stat-value">0</span></div>
       <div class="stat"><span class="stat-label">Duration</span><span id="statDuration" class="stat-value">0m</span></div>
+      <div class="stat"><span class="stat-label">Needs You</span><span id="statNeedsYou" class="stat-value orange">0</span></div>
     </div>
 
     <!-- Tabs -->
     <nav class="tabs">
-      <button class="tab active" data-tab="search">Search</button>
+      <button class="tab active" data-tab="resume">Resume</button>
+      <button class="tab" data-tab="search">Search</button>
       <button class="tab" data-tab="filters">Filters</button>
       <button class="tab" data-tab="form">Form Fill</button>
       <button class="tab" data-tab="advanced">Advanced</button>
       <button class="tab" data-tab="results">Results</button>
     </nav>
 
+    <!-- Tab: Resume -->
+    <section id="tab-resume" class="tab-content active">
+      <fieldset style="border:1px solid #0a66c2; border-radius:8px; padding:10px; margin-bottom:10px;">
+        <legend style="font-weight:600; color:#0a66c2; font-size:13px;">AI Matching and Form Filling (Claude)</legend>
+        <div class="field">
+          <label><input type="checkbox" id="useAi"> Enable AI to find likely jobs and answer form questions</label>
+        </div>
+        <div class="field">
+          <label for="openaiApiKey">Anthropic API Key</label>
+          <input type="password" id="openaiApiKey" placeholder="sk-ant-...">
+        </div>
+        <div class="field">
+          <label for="openaiModel">Model</label>
+          <select id="openaiModel">
+            <option value="claude-haiku-4-5-20251001">Claude Haiku 4.5 (cheapest)</option>
+            <option value="claude-sonnet-4-6">Claude Sonnet 4.6</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="resumeFile">Resume <small>(PDF, .txt or .md; uploaded to applications and read by the AI)</small></label>
+          <input type="file" id="resumeFile" accept=".pdf,.txt,.md">
+          <small id="resumeStatus">No resume added yet</small>
+          <textarea id="resumeText" rows="6" placeholder="Your resume's text appears here. You can also paste it."></textarea>
+        </div>
+        <div class="field">
+          <label for="transcriptFile">Transcript <small>(optional, for employers that ask for one)</small></label>
+          <input type="file" id="transcriptFile" accept=".pdf">
+          <small id="transcriptStatus">No transcript added yet</small>
+        </div>
+        <div class="field">
+          <label for="aiResumeContext">Your Profile Context <small>(AI uses this to answer questions)</small></label>
+          <textarea id="aiResumeContext" rows="6" placeholder="Paste your profile context here">Name: Amanuel Abu
+Email: amanuelalexabu@gmail.com
+Phone: (669) 292-8473
+Location: San Francisco, CA
+School: San Francisco State University, B.S. Computer Science
+Graduation: May 2026
+LinkedIn: linkedin.com/in/amanuelabu
+GitHub: github.com/amanuel2x
+Skills: Python, TypeScript, JavaScript, React, FastAPI, Node.js, PostgreSQL, Supabase, Git, Docker
+Gender: Male
+Race: Black or African American
+Hispanic/Latino: No
+Disability: No
+Veteran: No
+Sexual Orientation: Heterosexual
+Pronouns: He/Him
+Work Authorization: Yes, authorized in US
+Sponsorship: No, does not need sponsorship
+Years of Experience: 1
+GPA: 3.5
+Available: June 2026
+Willing to relocate: Yes</textarea>
+        </div>
+      </fieldset>
+    </section>
+
     <!-- Tab: Search Settings -->
-    <section id="tab-search" class="tab-content active">
+    <section id="tab-search" class="tab-content">
       <div class="field">
-        <label for="keywords">Keywords <small>(comma-separated)</small></label>
-        <input type="text" id="keywords" placeholder="frontend, react, python">
+        <label>Where to Look</label>
+        <div class="checkbox-group">
+          <label><input type="checkbox" name="sources" value="LinkedIn" checked> LinkedIn</label>
+          <label><input type="checkbox" name="sources" value="Handshake" checked> Handshake</label>
+          <label><input type="checkbox" name="sources" value="Muse" checked> The Muse</label>
+          <label title="Greenhouse, Lever and Workday job boards of about 60 companies"><input type="checkbox" name="sources" value="Companies" checked> Company Sites</label>
+          <label><input type="checkbox" name="sources" value="Simplify"> Simplify (tech)</label>
+          <label title="Needs a free key, see the Advanced tab"><input type="checkbox" name="sources" value="Adzuna"> Adzuna</label>
+        </div>
       </div>
       <div class="field">
-        <label for="location">Locations <small>(comma-separated)</small></label>
-        <input type="text" id="location" placeholder="NorthAmerica, Europe">
+        <label for="keywords">Job Titles or Keywords <small>(comma-separated, empty = decide from your resume)</small></label>
+        <input type="text" id="keywords" placeholder="barista, retail associate, receptionist">
+      </div>
+      <div class="field">
+        <button id="btnSuggest" class="btn btn-primary btn-small">Suggest From My Resume</button>
+        <span id="suggestStatus" class="save-status"></span>
+      </div>
+      <div class="field">
+        <label for="location">Locations <small>(comma-separated, or use ; for "Oakland, CA; Reno, NV")</small></label>
+        <input type="text" id="location" placeholder="San Francisco Bay Area; United States">
+      </div>
+      <div class="field">
+        <label for="minFitScore">Minimum Chance of an Interview <small>(0-100, estimated by AI from your resume)</small></label>
+        <input type="number" id="minFitScore" value="60" min="0" max="100">
+      </div>
+      <div class="field">
+        <label for="maxRated">Max Jobs to Rate Per Run <small>(more = better finds, higher API cost)</small></label>
+        <input type="number" id="maxRated" value="200" min="1">
       </div>
       <div class="field">
         <label>Experience Level</label>
@@ -160,8 +243,28 @@
     <!-- Tab: Form Fill -->
     <section id="tab-form" class="tab-content">
       <div class="field">
+        <label for="fullName">Full Name</label>
+        <input type="text" id="fullName" placeholder="John Doe">
+      </div>
+      <div class="field">
+        <label for="email">Email</label>
+        <input type="text" id="email" placeholder="john@example.com">
+      </div>
+      <div class="field">
         <label for="phoneNumber">Phone Number</label>
         <input type="text" id="phoneNumber" placeholder="1234567890">
+      </div>
+      <div class="field">
+        <label for="homeCity">Your City</label>
+        <input type="text" id="homeCity" placeholder="Oakland, CA">
+      </div>
+      <div class="field">
+        <label for="linkedinUrl">LinkedIn Profile</label>
+        <input type="text" id="linkedinUrl" placeholder="https://www.linkedin.com/in/johndoe">
+      </div>
+      <div class="field">
+        <label for="websiteUrl">Website, GitHub or Portfolio</label>
+        <input type="text" id="websiteUrl" placeholder="https://github.com/johndoe">
       </div>
       <div class="field">
         <label for="preferredCv">Preferred CV (1 = first, 2 = second, etc.)</label>
@@ -195,56 +298,24 @@ Salary expectations: 100000"></textarea>
 
     <!-- Tab: Advanced -->
     <section id="tab-advanced" class="tab-content">
-      <fieldset style="border:1px solid #0a66c2; border-radius:8px; padding:10px; margin-bottom:10px;">
-        <legend style="font-weight:600; color:#0a66c2; font-size:13px;">AI Form Filling (Claude)</legend>
-        <div class="field">
-          <label><input type="checkbox" id="useAi"> Enable AI to answer unknown form questions</label>
-        </div>
-        <div class="field">
-          <label for="openaiApiKey">Anthropic API Key</label>
-          <input type="password" id="openaiApiKey" placeholder="sk-ant-...">
-        </div>
-        <div class="field">
-          <label for="openaiModel">Model</label>
-          <select id="openaiModel">
-            <option value="claude-haiku-4-5-20251001">Claude Haiku 4.5 (cheapest)</option>
-            <option value="claude-sonnet-4-6">Claude Sonnet 4.6</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="resumeFile">Resume <small>(PDF, .txt or .md; the AI reads it before every answer)</small></label>
-          <input type="file" id="resumeFile" accept=".pdf,.txt,.md">
-          <small id="resumeStatus">No resume added yet</small>
-          <textarea id="resumeText" rows="6" placeholder="Your resume's text appears here. You can also paste it."></textarea>
-        </div>
-        <div class="field">
-          <label for="aiResumeContext">Your Profile Context <small>(AI uses this to answer questions)</small></label>
-          <textarea id="aiResumeContext" rows="6" placeholder="Paste your profile context here">Name: Amanuel Abu
-Email: amanuelalexabu@gmail.com
-Phone: (669) 292-8473
-Location: San Francisco, CA
-School: San Francisco State University, B.S. Computer Science
-Graduation: May 2026
-LinkedIn: linkedin.com/in/amanuelabu
-GitHub: github.com/amanuel2x
-Skills: Python, TypeScript, JavaScript, React, FastAPI, Node.js, PostgreSQL, Supabase, Git, Docker
-Gender: Male
-Race: Black or African American
-Hispanic/Latino: No
-Disability: No
-Veteran: No
-Sexual Orientation: Heterosexual
-Pronouns: He/Him
-Work Authorization: Yes, authorized in US
-Sponsorship: No, does not need sponsorship
-Years of Experience: 1
-GPA: 3.5
-Available: June 2026
-Willing to relocate: Yes</textarea>
-        </div>
-      </fieldset>
       <div class="field">
-        <label><input type="checkbox" id="dryRun"> Dry Run (simulate without submitting)</label>
+        <label for="handshakeUrl">Handshake Address <small>(if your school has its own)</small></label>
+        <input type="text" id="handshakeUrl" placeholder="https://app.joinhandshake.com">
+      </div>
+      <div class="field">
+        <label for="adzunaId">Adzuna App ID <small>(free from developer.adzuna.com; retail, food, healthcare, trades)</small></label>
+        <input type="text" id="adzunaId">
+      </div>
+      <div class="field">
+        <label for="adzunaKey">Adzuna App Key</label>
+        <input type="password" id="adzunaKey">
+      </div>
+      <div class="field">
+        <label for="humanWaitSeconds">Seconds to Wait for You <small>(at logins and captchas)</small></label>
+        <input type="number" id="humanWaitSeconds" value="180" min="0">
+      </div>
+      <div class="field">
+        <label><input type="checkbox" id="dryRun"> Dry Run (fill in forms without submitting)</label>
       </div>
       <div class="field">
         <label for="maxApplicationsPerRun">Max Applications Per Run (0 = unlimited)</label>

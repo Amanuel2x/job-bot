@@ -23,6 +23,8 @@ const statAlready = $("#statAlready");
 const statCannot = $("#statCannot");
 const statSkipped = $("#statSkipped");
 const statDuration = $("#statDuration");
+const statNeedsYou = $("#statNeedsYou");
+const btnApplyPage = $("#btnApplyPage");
 
 // Export buttons
 const btnExportCsv = $("#btnExportCsv");
@@ -43,6 +45,17 @@ function csvToArray(str) {
 function arrayToCsv(arr) {
   if (!arr || arr.length === 0) return "";
   return arr.join(", ");
+}
+
+/** Places contain commas ("Oakland, CA"), so ; separates them when there is one. */
+function placesToArray(str) {
+  return str.includes(";") || /^[^,]+,\s*[A-Z]{2}$/.test(str.trim())
+    ? str.split(";").map((s) => s.trim()).filter(Boolean)
+    : csvToArray(str);
+}
+
+function placesToText(arr) {
+  return (arr || []).join((arr || []).some((p) => p.includes(",")) ? "; " : ", ");
 }
 
 /**
@@ -92,7 +105,10 @@ function formatDuration(ms) {
 function gatherSettings() {
   return {
     keywords: csvToArray($("#keywords").value),
-    location: csvToArray($("#location").value),
+    location: placesToArray($("#location").value),
+    sources: getCheckedValues("sources"),
+    minFitScore: $("#minFitScore").value === "" ? 60 : Number($("#minFitScore").value),
+    maxRated: parseInt($("#maxRated").value, 10) || 200,
     experienceLevels: getCheckedValues("experienceLevel"),
     datePosted: [$("#datePosted").value],
     jobType: getCheckedValues("jobType"),
@@ -113,7 +129,12 @@ function gatherSettings() {
     blockJobDescription: csvToArray($("#blockJobDescription").value),
 
     // Form filling
+    fullName: $("#fullName").value.trim(),
+    email: $("#email").value.trim(),
     phoneNumber: $("#phoneNumber").value.trim(),
+    homeCity: $("#homeCity").value.trim(),
+    linkedinUrl: $("#linkedinUrl").value.trim(),
+    websiteUrl: $("#websiteUrl").value.trim(),
     preferredCv: parseInt($("#preferredCv").value, 10) || 1,
     defaultRadioOption: parseInt($("#defaultRadioOption").value, 10) || 0,
     answerAllCheckboxes: (() => {
@@ -131,6 +152,10 @@ function gatherSettings() {
     aiResumeContext: $("#aiResumeContext").value.trim(),
 
     // Advanced
+    handshakeUrl: $("#handshakeUrl").value.trim(),
+    adzunaId: $("#adzunaId").value.trim(),
+    adzunaKey: $("#adzunaKey").value.trim(),
+    humanWaitSeconds: $("#humanWaitSeconds").value === "" ? 180 : Number($("#humanWaitSeconds").value),
     dryRun: $("#dryRun").checked,
     maxApplicationsPerRun: parseInt($("#maxApplicationsPerRun").value, 10) || 0,
     followCompanies: $("#followCompanies").checked,
@@ -144,7 +169,10 @@ function populateSettings(s) {
   if (!s) return;
 
   $("#keywords").value = arrayToCsv(s.keywords);
-  $("#location").value = arrayToCsv(s.location);
+  $("#location").value = placesToText(s.location);
+  if (s.sources) setCheckedValues("sources", s.sources);
+  $("#minFitScore").value = s.minFitScore ?? 60;
+  $("#maxRated").value = s.maxRated || 200;
   setCheckedValues("experienceLevel", s.experienceLevels);
   if (s.datePosted?.[0]) $("#datePosted").value = s.datePosted[0];
   setCheckedValues("jobType", s.jobType);
@@ -165,7 +193,7 @@ function populateSettings(s) {
   $("#blockJobDescription").value = arrayToCsv(s.blockJobDescription);
 
   // Form fill
-  $("#phoneNumber").value = s.phoneNumber || "";
+
   $("#preferredCv").value = s.preferredCv || 1;
   $("#defaultRadioOption").value = String(s.defaultRadioOption || 0);
   if (s.answerAllCheckboxes === true) {
@@ -181,9 +209,22 @@ function populateSettings(s) {
   $("#useAi").checked = s.useAi || false;
   $("#openaiApiKey").value = s.openaiApiKey || "";
   if (s.openaiModel) $("#openaiModel").value = s.openaiModel;
-  $("#aiResumeContext").value = s.aiResumeContext || "";
+  if (s.aiResumeContext) $("#aiResumeContext").value = s.aiResumeContext;
+
+  // Contact details, taken from the profile text until they are filled in
+  const profile = parseKeyValueLines($("#aiResumeContext").value);
+  $("#fullName").value = s.fullName ?? profile.Name ?? "";
+  $("#email").value = s.email ?? profile.Email ?? "";
+  $("#phoneNumber").value = s.phoneNumber || (s.fullName === undefined && profile.Phone) || "";
+  $("#homeCity").value = s.homeCity ?? profile.Location ?? "";
+  $("#linkedinUrl").value = s.linkedinUrl ?? profile.LinkedIn ?? "";
+  $("#websiteUrl").value = s.websiteUrl ?? profile.GitHub ?? "";
 
   // Advanced
+  $("#handshakeUrl").value = s.handshakeUrl || "";
+  $("#adzunaId").value = s.adzunaId || "";
+  $("#adzunaKey").value = s.adzunaKey || "";
+  $("#humanWaitSeconds").value = s.humanWaitSeconds ?? 180;
   $("#dryRun").checked = s.dryRun || false;
   $("#maxApplicationsPerRun").value = s.maxApplicationsPerRun || 0;
   $("#followCompanies").checked = s.followCompanies || false;
@@ -207,8 +248,10 @@ async function saveSettings() {
 async function loadSettings() {
   const data = await chrome.storage.sync.get(null);
   populateSettings(data);
-  const { resumeText = "" } = await chrome.storage.local.get("resumeText");
-  showResume(resumeText);
+  const { resumeText = "", resumeFile, transcriptFile } =
+    await chrome.storage.local.get(["resumeText", "resumeFile", "transcriptFile"]);
+  showResume(resumeText, resumeText && !resumeFile ? "Choose your resume file again so it can be uploaded to applications" : "");
+  if (transcriptFile) $("#transcriptStatus").textContent = `${transcriptFile.name} saved`;
 }
 
 /* ───────── Resume ───────── */
@@ -219,16 +262,23 @@ function showResume(text, note = "") {
     note || (text ? `Resume loaded (${text.length} characters)` : "No resume added yet");
 }
 
-/** Have Claude transcribe the PDF, so the extension needs no PDF library. */
-async function pdfToText(file) {
-  const apiKey = $("#openaiApiKey").value.trim();
-  if (!apiKey) throw new Error("Add your Anthropic API key first, then choose the PDF again");
+/** {name, type, data} with the file as base64, which is how it is kept for uploading. */
+async function storedFile(file) {
+  if (file.size > 3 * 1024 * 1024) throw new Error("The file is over 3 MB. Export a smaller one");
   const dataUrl = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(file);
   });
+  return { name: file.name, type: file.type || "text/plain", data: dataUrl.split(",")[1] };
+}
+
+/** Have Claude transcribe the PDF, so the extension needs no PDF library. */
+async function pdfToText(file) {
+  const apiKey = $("#openaiApiKey").value.trim();
+  if (!apiKey) throw new Error("Add your Anthropic API key first, then choose the PDF again");
+  const data64 = (await storedFile(file)).data;
   const resp = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -243,7 +293,7 @@ async function pdfToText(file) {
       messages: [{
         role: "user",
         content: [
-          { type: "document", source: { type: "base64", media_type: "application/pdf", data: dataUrl.split(",")[1] } },
+          { type: "document", source: { type: "base64", media_type: "application/pdf", data: data64 } },
           { type: "text", text: "Transcribe this resume as plain text, word for word and complete. Output only the transcription." },
         ],
       }],
@@ -261,14 +311,52 @@ $("#resumeFile").addEventListener("change", async (e) => {
   $("#resumeStatus").textContent = "Reading resume...";
   try {
     const text = /\.pdf$/i.test(file.name) ? await pdfToText(file) : (await file.text()).trim();
-    await chrome.storage.local.set({ resumeText: text });
+    await chrome.storage.local.set({ resumeText: text, resumeFile: await storedFile(file) });
     showResume(text, `${file.name} saved (${text.length} characters). Check it below.`);
   } catch (err) {
     $("#resumeStatus").textContent = `Resume not saved: ${err.message}`;
   }
 });
 
+$("#transcriptFile").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    await chrome.storage.local.set({ transcriptFile: await storedFile(file) });
+    $("#transcriptStatus").textContent = `${file.name} saved`;
+  } catch (err) {
+    $("#transcriptStatus").textContent = `Transcript not saved: ${err.message}`;
+  }
+});
+
+/** What is missing before Claude can read the resume, or null. */
+function aiProblem() {
+  if (!$("#useAi").checked) return "Enable AI in the Resume tab first";
+  if (!$("#openaiApiKey").value.trim()) return "Add your Anthropic API key in the Resume tab";
+  if (!$("#resumeText").value.trim()) return "Add your resume in the Resume tab";
+  return null;
+}
+
+$("#btnSuggest").addEventListener("click", async () => {
+  const status = $("#suggestStatus");
+  const show = (text, ok = true) => { status.textContent = text; status.style.color = ok ? "" : "#dc2626"; };
+  if (aiProblem()) return show(aiProblem(), false);
+  await saveSettings();
+  show("Reading your resume...");
+  const reply = await chrome.runtime.sendMessage({ action: "SUGGEST_SEARCH" });
+  if (reply.error) return show(reply.error, false);
+  $("#keywords").value = arrayToCsv(reply.titles);
+  setCheckedValues("experienceLevel", reply.levels);
+  await saveSettings();
+  show("Done. Edit them if you like.");
+});
+
 /* ───────── Bot controls ───────── */
+
+function showProblem(text) {
+  saveStatus.textContent = text;
+  saveStatus.style.color = "#dc2626";
+}
 
 function updateUI(status) {
   if (status.running && !status.paused) {
@@ -293,6 +381,12 @@ function updateUI(status) {
     btnStop.disabled = true;
   }
 
+  btnApplyPage.disabled = status.running;
+  if (status.running && !status.paused && status.activity) {
+    statusBadge.textContent = status.activity;
+    if (status.needsYou) statusBadge.className = "badge badge-paused";
+  }
+
   if (status.dryRun && status.running) {
     statusBadge.textContent += " (Dry Run)";
   }
@@ -304,6 +398,7 @@ function updateUI(status) {
   statAlready.textContent = status.countAlreadyApplied || 0;
   statCannot.textContent = status.countCannotApply || 0;
   statSkipped.textContent = status.countSkipped || 0;
+  statNeedsYou.textContent = status.countNeedsYou || 0;
   statDuration.textContent = formatDuration(status.durationMs || 0);
 }
 
@@ -313,16 +408,10 @@ btnStart.addEventListener("click", async () => {
 
   // Validate required fields
   const settings = gatherSettings();
-  if (!settings.keywords || settings.keywords.length === 0) {
-    saveStatus.textContent = "Enter at least one keyword!";
-    saveStatus.style.color = "#dc2626";
-    return;
-  }
-  if (!settings.location || settings.location.length === 0) {
-    saveStatus.textContent = "Enter at least one location!";
-    saveStatus.style.color = "#dc2626";
-    return;
-  }
+  if (settings.useAi && aiProblem()) return showProblem(aiProblem());
+  if (!settings.sources.length) return showProblem("Choose where to look in the Search tab!");
+  if (!settings.keywords.length && !settings.useAi) return showProblem("Enter at least one keyword, or enable AI!");
+  if (!settings.location.length) return showProblem("Enter at least one location!");
   saveStatus.style.color = "";
 
   // Immediately update UI to show we're trying to start
@@ -341,6 +430,16 @@ btnStart.addEventListener("click", async () => {
   });
 
   // Start polling for status updates
+  startStatusPolling();
+});
+
+btnApplyPage.addEventListener("click", async () => {
+  await saveSettings();
+  if ($("#useAi").checked && aiProblem()) return showProblem(aiProblem());
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!/^https?:/.test(tab?.url || "")) return showProblem("Open a job page first!");
+  saveStatus.style.color = "";
+  chrome.runtime.sendMessage({ action: "APPLY_PAGE", tabId: tab.id });
   startStatusPolling();
 });
 
@@ -382,16 +481,19 @@ function renderResults(results) {
     CANNOT_APPLY: "log-error",
     ERROR: "log-error",
     CAP: "log-skip",
+    LOW_MATCH: "log-skip",
+    NEEDS_YOU: "log-needs-you",
+    UNCONFIRMED: "log-needs-you",
     SKIP: "log-skip",
   };
 
-  resultsLog.innerHTML = results
-    .map((r) => {
-      const cls = typeClass[r.type] || "log-info";
-      const time = new Date(r.timestamp).toLocaleTimeString();
-      return `<div class="${cls}">[${time}] [${r.type}] ${r.message}</div>`;
-    })
-    .join("");
+  // Text, not HTML: job titles come from other people's websites
+  resultsLog.replaceChildren(...results.map((r) => {
+    const line = document.createElement("div");
+    line.className = typeClass[r.type] || "log-info";
+    line.textContent = `[${new Date(r.timestamp).toLocaleTimeString()}] [${r.type}] ${r.message}`;
+    return line;
+  }));
 
   resultsLog.scrollTop = resultsLog.scrollHeight;
 }
@@ -408,7 +510,7 @@ btnExportCsv.addEventListener("click", () => {
       )
       .join("\n");
 
-    downloadFile(header + rows, "linkedin-bot-results.csv", "text/csv");
+    downloadFile(header + rows, "job-bot-results.csv", "text/csv");
   });
 });
 
@@ -417,7 +519,7 @@ btnExportJson.addEventListener("click", () => {
     if (!resp) return;
     downloadFile(
       JSON.stringify(resp, null, 2),
-      "linkedin-bot-results.json",
+      "job-bot-results.json",
       "application/json"
     );
   });

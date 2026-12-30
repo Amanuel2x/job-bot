@@ -5,7 +5,7 @@ Reads your resume, finds the jobs in any field you're most likely to get an inte
 | Component | What it does |
 |-----------|-------------|
 | **Python bot** (`/`) | Scrapes job listings, rates them against your resume, and opens the top matches in your browser |
-| **Chrome extension** (`EasyApplyJobsBot/extension/`) | Sits in your browser and auto-fills + submits LinkedIn Easy Apply forms |
+| **Chrome extension** (`EasyApplyJobsBot/extension/`) | Runs in your own browser: finds jobs that suit your resume on LinkedIn, Handshake and other sites, rates your chances, and applies |
 
 ---
 
@@ -137,7 +137,8 @@ accounts for it. Your Handshake account belongs to your school login, so keep
 
 ## Chrome Extension Setup
 
-The extension handles LinkedIn Easy Apply forms — it clicks through multi-step applications, fills in your answers, and submits automatically.
+The extension does what the Python bot does, without installing Python, and uses the sites you are
+already signed in to. Settings are kept in the browser, so it doesn't read `.env`.
 
 ### Install in Chrome
 
@@ -149,44 +150,32 @@ The extension handles LinkedIn Easy Apply forms — it clicks through multi-step
 
 ### Configure the extension
 
-Click the extension icon to open the settings panel. Key tabs:
+Click the extension icon to open the settings panel, then:
 
-**Search tab**
-- Set keywords (e.g. `software engineer, backend, python`)
-- Set locations (e.g. `NorthAmerica`, `Remote`)
-- Select experience levels — check `Internship` and `Entry level`
-- Set date posted, job type, and work location filters
+1. **Resume tab**: tick **Enable AI**, paste your Anthropic API key, and choose your resume (PDF, .txt
+   or .md). Keep the panel open until it says the resume is saved. Check the profile text below it.
+2. **Search tab**: choose where to look and your locations. Click **Suggest From My Resume** to fill in
+   job titles, or type any kind of job. **Minimum Chance of an Interview** is how good a match must be.
+3. **Form Fill tab**: check your name, email and other contact details. `Additional Questions` holds
+   your own fixed answers, one `Key: Value` per line, which win over the AI's.
+4. **Filters tab**: companies, titles or description words to skip or require.
+5. **Advanced tab**: turn on **Dry Run** for the first run, and set **Max Applications Per Run**.
 
-**Form Fill tab**
-- Add your phone number
-- Set `Preferred CV` to `1` (first uploaded resume on LinkedIn)
-- Fill in `Additional Questions` — one per line as `Key: Value`, e.g.:
-  ```
-  Python: 3
-  React: 2
-  Salary expectations: 80000
-  GPA: 3.5
-  ```
+### Run it
 
-**Advanced tab**
-- Enable **AI Form Filling** and paste your Anthropic API key to let Claude answer unknown questions
-- Choose your **Resume** file; its text goes into the system prompt for every answer
-- Set your profile context in the text box so the AI has accurate info
-- Enable **Dry Run** to simulate without submitting (good for testing)
-- Set **Max Applications Per Run** to cap how many it submits
+- **Start** searches the chosen sites, rates the listings, and applies best chance first, in a new tab.
+  LinkedIn comes last and is rated one job at a time.
+- **Apply to This Page** applies to the job open in the current tab, on any site, without rating it.
+- When a site wants a login or captcha, the bot brings its tab forward, the icon shows `!`, and it
+  waits for you (180 seconds unless you change it).
+- Closing the bot's tab stops it.
 
-**Filters tab**
-- Blacklist companies or title keywords you want to skip
-- Set required description keywords to only apply to matching roles
+The **Results tab** shows every job with the reason it was skipped or what is missing. `NEEDS_YOU` means
+a question it couldn't answer, a login or a captcha; `UNCONFIRMED` means it was submitted but the site
+showed no confirmation. Jobs already applied to are remembered and not tried again.
 
-### Run the bot
-
-1. Go to [linkedin.com/jobs](https://www.linkedin.com/jobs) (you must be logged in)
-2. Click the extension icon
-3. Hit **Save Settings**, then **Start**
-4. The bot opens job listings in a new tab and starts applying
-
-Results are logged in the **Results tab** and can be exported as CSV or JSON.
+After pulling a new version, click the reload arrow on `chrome://extensions/`. Chrome asks for access
+to all sites, because applications can be on any company's website.
 
 ---
 
@@ -225,9 +214,13 @@ Results are logged in the **Results tab** and can be exported as CSV or JSON.
 | `applied.json` | Log of every job applied to |
 | `EasyApplyJobsBot/extension/` | Chrome extension source |
 | `EasyApplyJobsBot/extension/manifest.json` | Extension config |
-| `EasyApplyJobsBot/extension/background/service-worker.js` | Bot orchestration logic |
+| `EasyApplyJobsBot/extension/background/service-worker.js` | Runs the bot, LinkedIn search |
+| `EasyApplyJobsBot/extension/background/ai.js` | Requests to Claude: search plan, ratings, form answers, cover letters |
+| `EasyApplyJobsBot/extension/background/sources.js` | Finds and shortlists jobs on the other sites |
+| `EasyApplyJobsBot/extension/background/applier.js` | Fills in and submits applications on any site |
 | `EasyApplyJobsBot/extension/popup/` | Settings UI |
-| `EasyApplyJobsBot/extension/content/` | Page interaction scripts |
+| `EasyApplyJobsBot/extension/content/page.js` | Reads and fills the form on the page |
+| `tests/extension.test.js` | Extension tests: `node --test tests/extension.test.js` |
 
 ---
 

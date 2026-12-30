@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "LinkedIn Easy Apply Bot",
-  "version": "1.0.0",
-  "description": "Automate LinkedIn Easy Apply job applications with configurable filters and form filling.",
+  "name": "Easy Apply Bot",
+  "version": "2.0.0",
+  "description": "Finds jobs that suit your resume on LinkedIn, Handshake and other sites, and fills in the applications.",
   "permissions": [
     "storage",
     "tabs",
@@ -10,7 +10,7 @@
     "scripting"
   ],
   "host_permissions": [
-    "https://www.linkedin.com/*"
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background/service-worker.js"

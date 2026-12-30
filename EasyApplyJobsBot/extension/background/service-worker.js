@@ -2,7 +2,11 @@
  * Service worker — orchestrates the bot.
  * Uses chrome.scripting.executeScript to run code directly in the tab.
  * No content script messaging — eliminates injection/listener issues.
+ *
+ * ai.js: requests to Claude. sources.js: finding jobs. applier.js: filling in any application form.
  */
+
+importScripts("ai.js", "sources.js", "applier.js");
 
 /* ───────── URL Generator ───────── */
 
@@ -46,7 +50,7 @@ function buildMultiValueParam(values, codeMap, paramName) {
 
 function generateSearchUrls(settings) {
   const locations = settings.location || [];
-  const keywords = settings.keywords || [];
+  const keywords = settings.keywords;
   const urls = [];
   for (const location of locations) {
     for (const keyword of keywords) {
@@ -73,10 +77,13 @@ function generateSearchUrls(settings) {
 /* ───────── State ───────── */
 let botState = {
   running: false, paused: false, dryRun: false,
-  urls: [], currentUrlIndex: 0,
+  urls: [],
   countJobs: 0, countApplied: 0, countBlacklisted: 0,
   countAlreadyApplied: 0, countCannotApply: 0, countSkipped: 0,
+  countNeedsYou: 0, countDryRun: 0,
   maxApplicationsPerRun: 0, startTime: 0, tabId: null, results: [],
+  activity: "", needsYou: false, humanWaitSeconds: 180, unattendedHosts: new Set(),
+  done: {}, // jobs already applied to, from every earlier run: {job id: {status, title, company, url, date}}
 };
 
 const JOBS_PER_PAGE = 25;
@@ -91,7 +98,11 @@ function sleep(ms) {
 
 /* ───────── Settings ───────── */
 async function loadSettings() {
-  return new Promise((resolve) => chrome.storage.sync.get(null, resolve));
+  const settings = await chrome.storage.sync.get(null);
+  // The resume is in storage.local because sync allows only 8 KB per item
+  const { resumeText = "", resumeFile = null, transcriptFile = null } =
+    await chrome.storage.local.get(["resumeText", "resumeFile", "transcriptFile"]);
+  return { location: [], ...settings, sources: settings.sources || ["LinkedIn"], resumeText, resumeFile, transcriptFile };
 }
 
 async function saveResults() {
@@ -102,7 +113,7 @@ async function saveResults() {
       countBlacklisted: botState.countBlacklisted,
       countAlreadyApplied: botState.countAlreadyApplied,
       countCannotApply: botState.countCannotApply,
-      countSkipped: botState.countSkipped,
+      countSkipped: botState.countSkipped, countNeedsYou: botState.countNeedsYou,
       startTime: botState.startTime, endTime: Date.now(),
     },
   });
@@ -223,9 +234,9 @@ function TAB_diagnosePage() {
   };
 }
 
-// ── STEP 1: Analyze page, check filters, click Easy Apply ──
-// Returns: { status, message, label } — if status is "clicked", the Easy Apply was clicked
-function TAB_clickEasyApply(settings) {
+// ── Read the LinkedIn job page and find the Easy Apply button ──
+// Returns: { status: "found"|"already_applied"|"cannot_apply", title, company, location, description, applyUrl }
+function TAB_readLinkedInJob() {
   function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
   async function waitForContent(timeoutMs) {
@@ -295,23 +306,6 @@ function TAB_clickEasyApply(settings) {
     return { title, company, location, description };
   }
 
-  function checkBlacklist(props, s) {
-    const t = (props.title || "").toLowerCase(), co = (props.company || "").toLowerCase(), d = (props.description || "").toLowerCase();
-    const bl = (s.blacklistCompanies || []).map(c => c.toLowerCase());
-    if (bl.some(bc => co.includes(bc))) return "Blacklisted company";
-    const bt = (s.blackListTitles || []).map(x => x.toLowerCase());
-    if (bt.some(x => t.includes(x))) return "Blacklisted title";
-    const oc = (s.onlyApplyCompanies || []).map(c => c.toLowerCase());
-    if (oc.length > 0 && !oc.some(c => co.includes(c))) return "Not in company whitelist";
-    const ot = (s.onlyApplyTitles || []).map(x => x.toLowerCase());
-    if (ot.length > 0 && !ot.some(x => t.includes(x))) return "Not in title whitelist";
-    const bd = (s.blockJobDescription || []).map(k => k.toLowerCase());
-    if (bd.some(k => d.includes(k))) return "Blocked description keyword";
-    const od = (s.onlyApplyJobDescription || []).map(k => k.toLowerCase());
-    if (od.length > 0 && !od.some(k => d.includes(k))) return "Missing required description keyword";
-    return null;
-  }
-
   function findEasyApply() {
     // <a> with aria-label (current LinkedIn)
     let el = document.querySelector("a[aria-label*='Easy Apply']");
@@ -331,586 +325,239 @@ function TAB_clickEasyApply(settings) {
     await waitForContent(20000);
     await sleepMs(2000);
     const props = getProps();
-    const label = [props.title || "(no title)", props.company || "(no company)"].filter(Boolean).join(" @ ");
-    const blReason = checkBlacklist(props, settings);
-    if (blReason) return { status: "blacklisted", message: label + " - " + blReason, label };
     const easyBtn = findEasyApply();
     if (!easyBtn) {
-      if (document.body.textContent.includes("Applied")) return { status: "already_applied", message: label + " - Already applied", label };
-      return { status: "cannot_apply", message: label + " - No Easy Apply button found", label };
+      return { ...props, status: document.body.textContent.includes("Applied") ? "already_applied" : "cannot_apply" };
     }
-    // Return the href so the service worker can navigate to the apply page
-    const applyUrl = easyBtn.href || easyBtn.getAttribute("href") || "";
-    return { status: "clicked", message: label + " - Easy Apply found", label, applyUrl };
+    return { ...props, status: "found", applyUrl: easyBtn.href || "" };
   })();
-}
-
-// ── STEP 2: Handle one form step (fill fields, find next action) ──
-// Returns: { action: "submit"|"continue"|"review"|"stuck"|"waiting", formElements: [...] }
-function TAB_handleFormStep(settings) {
-  function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-  // Wait for the Easy Apply modal/dialog to appear
-  async function waitForModal(timeoutMs) {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      // Check for dialog/modal containers
-      const modal = document.querySelector(
-        "[role='dialog'], [class*='artdeco-modal'], [class*='jobs-easy-apply-modal'], " +
-        "[class*='jobs-apply-form'], [class*='easy-apply'], [class*='jpac-modal']"
-      );
-      if (modal && modal.textContent.trim().length > 20) return modal;
-
-      // Check for any form inside an overlay
-      const overlay = document.querySelector("[class*='overlay'] form, [class*='modal'] form");
-      if (overlay) return overlay;
-
-      // Check for Submit/Continue/Review buttons anywhere (they only appear in the form)
-      for (const el of document.querySelectorAll("button, [role='button']")) {
-        const aria = (el.getAttribute("aria-label") || "").toLowerCase();
-        const txt = el.textContent.trim().toLowerCase();
-        if (aria.includes("submit application") || aria.includes("continue to next") ||
-            aria.includes("review your application") || txt.includes("submit application") ||
-            txt.includes("next") || aria.includes("dismiss")) {
-          return el.closest("[role='dialog'], [class*='modal'], [class*='overlay']") || document.body;
-        }
-      }
-
-      await sleepMs(800);
-    }
-    return null;
-  }
-  function fillPhone(phoneNumber) {
-    if (!phoneNumber) return;
-    for (const sel of ["input[type='tel']", "input[name*='phone' i]", "input[id*='phone' i]"]) {
-      for (const inp of document.querySelectorAll(sel)) {
-        if (inp.offsetParent !== null && inp.value === "") {
-          inp.focus(); inp.value = phoneNumber;
-          inp.dispatchEvent(new Event("input", { bubbles: true }));
-          inp.dispatchEvent(new Event("change", { bubbles: true }));
-          return;
-        }
-      }
-    }
-  }
-
-  function fillInputFields(answers) {
-    if (!answers || Object.keys(answers).length === 0) return;
-    for (const group of document.querySelectorAll(".jobs-easy-apply-form-section__grouping, [class*='form-component'], .fb-dash-form-element")) {
-      const lbl = group.querySelector("label, legend, span[class*='label']");
-      if (!lbl) continue;
-      const labelText = lbl.textContent.trim().toLowerCase();
-      const input = group.querySelector("input:not([type='hidden']):not([type='checkbox']):not([type='radio'])");
-      if (!input || input.value !== "" || input.offsetParent === null) continue;
-      for (const [key, value] of Object.entries(answers)) {
-        if (labelText.includes(key.toLowerCase())) {
-          input.focus(); input.value = String(value);
-          input.dispatchEvent(new Event("input", { bubbles: true }));
-          input.dispatchEvent(new Event("change", { bubbles: true }));
-          break;
-        }
-      }
-    }
-  }
-
-  function fillRadios(defaultOption) {
-    if (!defaultOption) return;
-    for (const fs of document.querySelectorAll("fieldset")) {
-      const radios = fs.querySelectorAll("input[type='radio']");
-      if (radios.length === 0 || [...radios].some(r => r.checked)) continue;
-      const idx = Math.min(defaultOption - 1, radios.length - 1);
-      if (radios[idx]) radios[idx].click();
-    }
-  }
-
-  function chooseResume(preferredCv) {
-    try {
-      const req = document.querySelector(".jobs-document-upload__title--is-required");
-      if (!req) return;
-      const resumes = document.querySelectorAll("div[class*='ui-attachment--pdf']");
-      if (resumes.length === 0) return;
-      const idx = Math.min((preferredCv || 1) - 1, resumes.length - 1);
-      if (resumes[idx]?.getAttribute("aria-label") === "Select this resume") resumes[idx].click();
-    } catch {}
-  }
-
-  function findClickable(ariaLabels, textMatches) {
-    for (const al of ariaLabels) {
-      const el = document.querySelector("[aria-label='" + al + "'], [aria-label*='" + al + "']");
-      if (el?.offsetParent !== null) return el;
-    }
-    for (const c of document.querySelectorAll("button, a, [role='button'], footer button, footer a")) {
-      const txt = c.textContent.trim().toLowerCase();
-      for (const tm of textMatches) {
-        if (txt.includes(tm.toLowerCase()) && c.offsetParent !== null) return c;
-      }
-    }
-    return null;
-  }
-
-  // Main async flow — wait for modal, then fill and act
-  return (async () => {
-    // Wait for the Easy Apply modal to appear
-    const modal = await waitForModal(15000);
-    if (!modal) {
-      // No modal found — dump what's on the page
-      const visible = [...document.querySelectorAll("button, a, [role='button'], [role='dialog'], [class*='modal']")]
-        .filter(el => el.offsetParent !== null)
-        .map(el => el.tagName + "[" + (el.getAttribute("aria-label") || el.getAttribute("role") || el.textContent.trim().substring(0, 40)) + "]")
-        .filter(t => t.length > 3);
-      return { action: "stuck", formElements: visible.slice(0, 15), debug: "no modal found" };
-    }
-
-    // Fill all fields
-    chooseResume(settings.preferredCv || 1);
-    fillPhone(settings.phoneNumber || "");
-    fillInputFields(settings.additionalQuestions || {});
-    fillRadios(settings.defaultRadioOption || 0);
-
-    // Unfollow if needed
-    if (!settings.followCompanies) {
-      try { const l = document.querySelector("label[for='follow-company-checkbox']"); if (l) l.click(); } catch {}
-    }
-
-    // Find next action
-    const submitEl = findClickable(["Submit application", "Submit"], ["submit application"]);
-    if (submitEl) { submitEl.click(); return { action: "submit" }; }
-
-    const reviewEl = findClickable(["Review your application", "Review"], ["review your application"]);
-    if (reviewEl) { reviewEl.click(); return { action: "review" }; }
-
-    const continueEl = findClickable(["Continue to next step", "Next"], ["continue to next step", "next"]);
-    if (continueEl) { continueEl.click(); return { action: "continue" }; }
-
-    // Stuck — dump visible elements INSIDE the modal
-    const modalEls = [...(modal.querySelectorAll ? modal.querySelectorAll("button, a, [role='button'], input, select") : [])]
-      .filter(el => el.offsetParent !== null)
-      .map(el => el.tagName + "[" + (el.getAttribute("aria-label") || el.getAttribute("type") || el.textContent.trim().substring(0, 40)) + "]")
-      .filter(t => t.length > 3);
-
-    // Also check all dialogs on page
-    const allDialogs = [...document.querySelectorAll("[role='dialog'], [class*='modal'], [class*='overlay']")]
-      .map(d => ({ classes: d.className?.toString().substring(0, 80), children: d.children.length, text: d.textContent.trim().substring(0, 100) }));
-
-    return { action: "stuck", formElements: modalEls.slice(0, 15), dialogs: allDialogs.slice(0, 3), debug: "modal found but no nav buttons" };
-  })();
-}
-
-/* ───────── Claude AI Integration ───────── */
-
-/**
- * Call Claude API to answer a form question.
- * Runs in the service worker (has fetch access).
- */
-async function askOpenAI(apiKey, model, resumeContext, question, fieldType, options) {
-  // Uploaded in the popup's Advanced tab. In storage.local because sync allows only 8 KB per item.
-  const { resumeText = "" } = await chrome.storage.local.get("resumeText");
-  const systemPrompt = `You are filling out a job application form on LinkedIn. Answer the question based on the applicant's resume and profile below. Rules:
-- Be concise and direct
-- For text fields: give ONLY the answer, no explanation
-- For radio/select fields: respond with EXACTLY one of the provided options
-- For numeric fields: respond with ONLY a number
-- If the question asks about years of experience with a specific skill, give a number based on the resume (0 if it isn't there)
-- The resume is the source of truth for education, jobs, projects and skills. Never invent experience
-- If neither the resume nor the profile supports a truthful answer, reply with exactly UNKNOWN
-- Never say "I" - answer as if you are the applicant
-- For disability: No
-- For veteran: No
-- For gender: Male
-- For race/ethnicity: Black or African American
-- For Hispanic/Latino: No
-- For sexual orientation: Heterosexual
-- For sponsorship: No
-- For work authorization: Yes
-- NEVER choose "Decline" or "Prefer not to say" - always give a real answer
-- Keep dropdown answers SHORT (1-3 words)
-
-<resume>
-${resumeText || "(not uploaded)"}
-</resume>
-
-<applicant_profile>
-${resumeContext}
-</applicant_profile>`;
-
-  const userMsg = `Question: "${question}"
-Field type: ${fieldType}${options && options.length > 0 ? "\nOptions: " + options.join(", ") : ""}
-Answer:`;
-
-  try {
-    const resp = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-dangerous-direct-browser-access": "true",
-      },
-      body: JSON.stringify({
-        model: model || "claude-haiku-4-5-20251001",
-        max_tokens: 1000,
-        system: systemPrompt,
-        messages: [
-          { role: "user", content: userMsg },
-        ],
-      }),
-    });
-
-    if (!resp.ok) {
-      const err = await resp.text();
-      console.error("[Bot] Claude error:", resp.status, err.substring(0, 200));
-      return null;
-    }
-
-    const data = await resp.json();
-    const answer = data.content?.find((b) => b.type === "text")?.text?.trim();
-    if (!answer || answer === "UNKNOWN") return null;
-    console.log("[Bot] AI answer for '" + question.substring(0, 50) + "':", answer);
-    return answer;
-  } catch (e) {
-    console.error("[Bot] Claude fetch error:", e.message);
-    return null;
-  }
-}
-
-/**
- * Extract unfilled required fields from the form page.
- * Runs inside the LinkedIn tab.
- */
-function TAB_getUnfilledFields() {
-  const fields = [];
-
-  // Text/number inputs
-  const groups = document.querySelectorAll(
-    ".jobs-easy-apply-form-section__grouping, [class*='form-component'], .fb-dash-form-element, [class*='form-section']"
-  );
-  for (const group of groups) {
-    const lbl = group.querySelector("label, legend, span[class*='label'], [class*='question']");
-    if (!lbl) continue;
-    const question = lbl.textContent.trim();
-    if (!question || question.length < 3) continue;
-
-    // Text/number input
-    const input = group.querySelector("input:not([type='hidden']):not([type='checkbox']):not([type='radio']), textarea");
-    if (input && input.offsetParent !== null && input.value.trim() === "") {
-      fields.push({ question, type: input.type || "text", selector: getSelector(input), options: [] });
-      continue;
-    }
-
-    // Select/dropdown
-    const select = group.querySelector("select");
-    if (select && select.offsetParent !== null && (!select.value || select.selectedIndex <= 0)) {
-      const opts = [...select.options].filter(o => o.value).map(o => o.text.trim());
-      fields.push({ question, type: "select", selector: getSelector(select), options: opts });
-      continue;
-    }
-
-    // Radio buttons
-    const radios = group.querySelectorAll("input[type='radio']");
-    if (radios.length > 0 && ![...radios].some(r => r.checked)) {
-      const labels = [...group.querySelectorAll("label")].map(l => l.textContent.trim()).filter(t => t.length > 0 && t !== question);
-      fields.push({ question, type: "radio", selector: "", options: labels });
-      continue;
-    }
-  }
-
-  function getSelector(el) {
-    if (el.id) return "#" + el.id;
-    if (el.name) return "[name='" + el.name + "']";
-    return "";
-  }
-
-  return fields;
-}
-
-/**
- * Fill a specific field with an AI-generated answer.
- * Runs inside the LinkedIn tab.
- */
-function TAB_fillAiAnswer(question, answer, fieldType, selector) {
-  function setInputValue(el, val) {
-    el.focus();
-    el.value = val;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  }
-
-  // Try by selector first
-  if (selector) {
-    const el = document.querySelector(selector);
-    if (el && el.offsetParent !== null) {
-      if (fieldType === "select") {
-        const opt = [...el.options].find(o => o.text.toLowerCase().includes(answer.toLowerCase()));
-        if (opt) { el.value = opt.value; el.dispatchEvent(new Event("change", { bubbles: true })); return true; }
-      } else {
-        setInputValue(el, answer);
-        return true;
-      }
-    }
-  }
-
-  // Fallback: find by question text
-  const groups = document.querySelectorAll(
-    ".jobs-easy-apply-form-section__grouping, [class*='form-component'], .fb-dash-form-element, [class*='form-section']"
-  );
-  for (const group of groups) {
-    const lbl = group.querySelector("label, legend, span[class*='label'], [class*='question']");
-    if (!lbl || !lbl.textContent.trim().toLowerCase().includes(question.toLowerCase().substring(0, 30))) continue;
-
-    if (fieldType === "radio") {
-      const labels = group.querySelectorAll("label");
-      for (const lab of labels) {
-        if (lab.textContent.trim().toLowerCase().includes(answer.toLowerCase())) {
-          const radio = lab.querySelector("input[type='radio']") || lab.previousElementSibling;
-          if (radio) { radio.click(); return true; }
-        }
-      }
-      // Fallback: click first radio if answer doesn't match options
-      const firstRadio = group.querySelector("input[type='radio']");
-      if (firstRadio) { firstRadio.click(); return true; }
-    }
-
-    if (fieldType === "select") {
-      const select = group.querySelector("select");
-      if (select) {
-        const opt = [...select.options].find(o => o.text.toLowerCase().includes(answer.toLowerCase()));
-        if (opt) { select.value = opt.value; select.dispatchEvent(new Event("change", { bubbles: true })); return true; }
-      }
-    }
-
-    const input = group.querySelector("input:not([type='hidden']):not([type='checkbox']):not([type='radio']), textarea");
-    if (input && input.offsetParent !== null) {
-      setInputValue(input, answer);
-      return true;
-    }
-  }
-  return false;
 }
 
 /* ───────── Core bot loop ───────── */
-async function startBot() {
-  console.log("[Bot] Starting...");
-  const settings = await loadSettings();
-  console.log("[Bot] Settings:", JSON.stringify({ keywords: settings.keywords, location: settings.location, dryRun: settings.dryRun }));
 
+/** Waits while paused. False once the bot has been stopped. */
+async function keepGoing() {
+  while (botState.paused && botState.running) await sleep(1000);
+  return botState.running;
+}
+
+/** Runs task with fresh counters, keeping the service worker awake until it is finished. */
+async function runBot(task) {
+  if (botState.running) return;
   botState.running = true;
-  botState.paused = false;
-  botState.dryRun = settings.dryRun || false;
-  botState.maxApplicationsPerRun = settings.maxApplicationsPerRun || 0;
-  botState.startTime = Date.now();
-  botState.countJobs = 0;
-  botState.countApplied = 0;
-  botState.countBlacklisted = 0;
-  botState.countAlreadyApplied = 0;
-  botState.countCannotApply = 0;
-  botState.countSkipped = 0;
-  botState.results = [];
-
-  botState.urls = generateSearchUrls(settings);
-  console.log("[Bot] Generated", botState.urls.length, "URLs");
-
-  if (botState.urls.length === 0) {
-    logResult("ERROR", "No URLs generated. Need keywords + locations.");
-    botState.running = false;
-    await saveResults();
-    broadcastStatus();
-    return;
-  }
-
-  // Find LinkedIn tab
-  const tabs = await chrome.tabs.query({ url: "https://www.linkedin.com/*" });
-  if (tabs.length > 0) {
-    botState.tabId = tabs[0].id;
-    console.log("[Bot] Using tab:", botState.tabId);
-  } else {
-    const newTab = await chrome.tabs.create({ url: "https://www.linkedin.com/jobs/" });
-    botState.tabId = newTab.id;
-    await sleep(5000);
-  }
-
+  while (botState.busy) await sleep(300); // a run that was just stopped is still finishing its step
+  botState.busy = true;
+  const { appliedJobs = {} } = await chrome.storage.local.get("appliedJobs");
+  const settings = await loadSettings();
+  Object.assign(botState, {
+    running: true, paused: false, dryRun: settings.dryRun || false,
+    maxApplicationsPerRun: settings.maxApplicationsPerRun || 0,
+    startTime: Date.now(), countJobs: 0, countApplied: 0, countBlacklisted: 0, countAlreadyApplied: 0,
+    countCannotApply: 0, countSkipped: 0, countNeedsYou: 0, countDryRun: 0,
+    humanWaitSeconds: settings.humanWaitSeconds ?? 180, results: [], urls: [], unattendedHosts: new Set(), done: appliedJobs,
+  });
+  // Chrome shuts down a service worker after 30 idle seconds, which waiting for a page or for the user can take
+  const keepAwake = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
   broadcastStatus();
-
   try {
-    await processUrls(settings);
+    await task(settings);
   } catch (e) {
-    console.error("[Bot] Fatal:", e);
-    logResult("ERROR", "Fatal: " + e.message);
+    console.error("[Bot] Stopped by:", e);
+    logResult("ERROR", e.status === 401 ? "Anthropic rejected the API key. Check it in the Resume tab." : "Stopped: " + e.message);
   }
-
-  botState.running = false;
+  clearInterval(keepAwake);
+  botState.running = botState.busy = false;
+  setActivity("");
   await saveResults();
   broadcastStatus();
 }
 
-async function processUrls(settings) {
-  for (let i = 0; i < botState.urls.length; i++) {
-    if (!botState.running) break;
-    while (botState.paused) await sleep(1000);
+async function startBot() {
+  await runBot(async (settings) => {
+    const search = await buildSearch(settings);
+    if (!search.titles.length) throw new Error("add keywords, or turn on AI and add your resume");
+    if (!settings.location.length) throw new Error("add at least one location");
+    settings = { ...settings, keywords: search.titles, experienceLevels: search.levels };
 
-    const searchUrl = botState.urls[i];
+    const tab = await chrome.tabs.create({ url: "about:blank" });
+    botState.tabId = tab.id;
+    const linkedIn = settings.sources.includes("LinkedIn");
+    const ratings = aiEnabled(settings) ? settings.maxRated || 200 : Infinity;
+    // Leave LinkedIn, which is rated as it goes, its share
+    const others = linkedIn && ratings !== Infinity ? Math.ceil(ratings / 2) : ratings;
+    if (settings.sources.some((s) => s !== "LinkedIn")) await applyToFoundJobs(search, settings, others);
+    if (linkedIn && botState.running && !capReached()) {
+      botState.urls = generateSearchUrls(settings);
+      await processLinkedIn(settings, ratings === Infinity ? ratings : ratings - others);
+    }
+  });
+}
+
+/** Apply to the page the user is looking at, without rating it first. */
+async function applyToCurrentPage(tabId) {
+  await runBot(async (settings) => {
+    botState.tabId = tabId;
+    const info = await callPage("describeJob");
+    if (!info) throw new Error("this page can't be read. Open a job page first");
+    const { url } = await chrome.tabs.get(tabId);
+    const job = { id: "page_" + url.split("#")[0], title: info.title || info.pageTitle, company: info.company, url, description: info.text };
+    recordOutcome(job, await applyOnPage(job, settings, botState.dryRun));
+  });
+}
+
+/** {titles, skills, levels}: the user's own settings, with gaps filled in from the resume. */
+async function buildSearch(settings) {
+  let plan = { titles: [], skills: [], level: null };
+  if (aiEnabled(settings)) {
+    if (!settings.resumeText) throw new Error("add your resume in the Resume tab, so Claude can match jobs to it");
+    setActivity("Reading resume");
+    plan = await getSearchPlan(settings);
+  }
+  const search = {
+    titles: settings.keywords?.length ? settings.keywords : plan.titles,
+    levels: settings.experienceLevels?.length ? settings.experienceLevels : LEVEL_CHECKBOXES[plan.level] || [],
+    skills: plan.skills,
+  };
+  logResult("INFO", `Searching for: ${search.titles.join(", ")}${search.levels.length ? ` (${search.levels.join(", ")})` : ""}`);
+  return search;
+}
+
+const labelOf = (job) => `${job.title || "(no title)"} @ ${job.company || "(no company)"}`;
+const minScore = (settings) => settings.minFitScore ?? 60;
+const fitNote = (r) => `${r.score}% chance: ${r.missing || r.reason}`;
+
+function capReached() {
+  // Unconfirmed ones were submitted, and a dry run should stop at the same point as a real one
+  const count = botState.results.filter((r) => ["APPLIED", "UNCONFIRMED", "DRY_RUN"].includes(r.type)).length;
+  return botState.maxApplicationsPerRun > 0 && count >= botState.maxApplicationsPerRun;
+}
+
+/** Log and count how a job went, and remember it if it shouldn't be tried again. */
+function recordOutcome(job, { status, detail }, rating = null) {
+  const [type, counter] = {
+    applied: ["APPLIED", "countApplied"], dry_run: ["DRY_RUN", "countDryRun"],
+    already_applied: ["ALREADY_APPLIED", "countAlreadyApplied"], unconfirmed: ["UNCONFIRMED", "countNeedsYou"],
+    needs_human: ["NEEDS_YOU", "countNeedsYou"], failed: ["CANNOT_APPLY", "countCannotApply"],
+  }[status] || ["SKIPPED", "countSkipped"];
+  if (status === "stopped") return;
+  botState.countJobs++;
+  botState[counter]++;
+  logResult(type, [labelOf(job), rating && `${rating.score}% chance`, detail].filter(Boolean).join(" - "), job.url);
+  if (["applied", "already_applied", "unconfirmed"].includes(status)) {
+    botState.done[job.id] = { status, title: job.title, company: job.company, url: job.url, date: new Date().toISOString() };
+    chrome.storage.local.set({ appliedJobs: botState.done });
+  }
+  broadcastStatus();
+  saveResults();
+}
+
+function skipJob(job, type, reason) {
+  botState.countJobs++;
+  botState[type === "BLACKLISTED" ? "countBlacklisted" : "countSkipped"]++;
+  logResult(type, `${labelOf(job)} - ${reason}`, job.url);
+  broadcastStatus();
+}
+
+/** Everywhere but LinkedIn: collect the listings, rate them, then apply best chance first. */
+async function applyToFoundJobs(search, settings, limit) {
+  let jobs = await findJobs(search, settings, limit);
+  let ratings = {};
+  if (aiEnabled(settings) && jobs.length) {
+    setActivity(`Rating ${jobs.length} jobs`);
+    ratings = await rateJobs(jobs, settings);
+    const likely = (j) => ratings[j.id]?.score >= minScore(settings);
+    jobs.filter((j) => !likely(j)).forEach((j) => skipJob(j, "LOW_MATCH", ratings[j.id] ? fitNote(ratings[j.id]) : "not rated"));
+    jobs = jobs.filter(likely).sort((a, b) => ratings[b.id].score - ratings[a.id].score || b.score - a.score);
+  }
+  logResult("INFO", `${jobs.length} jobs worth applying to`);
+  setActivity("");
+  for (const job of jobs) {
+    if (!(await keepGoing())) return;
+    if (capReached()) { logResult("CAP", "Reached limit: " + botState.maxApplicationsPerRun); return; }
+    await navigateTab(job.url);
+    recordOutcome(job, await applyOnPage(job, settings, botState.dryRun), ratings[job.id]);
+  }
+}
+
+async function processLinkedIn(settings, ratingsLeft) {
+  for (const searchUrl of botState.urls) {
+    if (!(await keepGoing())) return;
     await navigateTab(searchUrl);
+    let page = await scanPage();
+    if (page?.main.login) {
+      if (!(await waitForHuman("LinkedIn login", (p) => p.main.login, 300))) return;
+      await navigateTab(searchUrl);
+    }
 
-    // Get total jobs — run directly in tab
     const totalJobs = await runInTab(TAB_getTotalJobs);
-    console.log("[Bot] Total jobs:", totalJobs);
-
-    if (!totalJobs || totalJobs === 0) {
+    if (!totalJobs) {
       logResult("SKIP", "No jobs found for: " + searchUrl.substring(0, 80));
       continue;
     }
 
     const totalPages = Math.min(Math.ceil(totalJobs / JOBS_PER_PAGE), 40);
-
-    for (let page = 0; page < totalPages; page++) {
-      if (!botState.running) break;
-      while (botState.paused) await sleep(1000);
-
-      const pageUrl = searchUrl + "&start=" + (page * JOBS_PER_PAGE);
-      if (page > 0) await navigateTab(pageUrl);
-
-      // Get job IDs — run directly in tab
-      const jobIds = await runInTab(TAB_getJobIds);
-      console.log("[Bot] Page", page, "- found", jobIds?.length || 0, "jobs");
-
-      if (!jobIds || jobIds.length === 0) continue;
+    for (let pageNumber = 0; pageNumber < totalPages; pageNumber++) {
+      if (!(await keepGoing())) return;
+      if (pageNumber > 0) await navigateTab(searchUrl + "&start=" + pageNumber * JOBS_PER_PAGE);
+      const jobIds = (await runInTab(TAB_getJobIds)) || [];
 
       for (const jobId of jobIds) {
-        if (!botState.running) break;
-        while (botState.paused) await sleep(1000);
+        if (!(await keepGoing())) return;
+        if (capReached()) { logResult("CAP", "Reached limit: " + botState.maxApplicationsPerRun); return; }
+        if (seenOnLinkedIn(jobId)) continue;
 
-        // Check cap
-        if (botState.maxApplicationsPerRun > 0 && botState.countApplied >= botState.maxApplicationsPerRun) {
-          logResult("CAP", "Reached limit: " + botState.maxApplicationsPerRun);
-          botState.running = false;
-          break;
-        }
+        const url = "https://www.linkedin.com/jobs/view/" + jobId;
+        await navigateTab(url);
+        const read = await runInTab(TAB_readLinkedInJob);
+        const job = { ...read, id: "linkedin_" + jobId, url };
+        if (!read) { recordOutcome(job, { status: "failed", detail: "No response from tab" }); continue; }
+        const blocked = filterReason(job, settings);
+        if (blocked) { skipJob(job, "BLACKLISTED", blocked); continue; }
+        if (read.status === "already_applied") { recordOutcome(job, { status: "already_applied" }); continue; }
+        if (read.status !== "found") { recordOutcome(job, { status: "failed", detail: "No Easy Apply button found" }); continue; }
+        if (!rightLevel(job.title, settings.experienceLevels)) { skipJob(job, "LOW_MATCH", "wrong seniority"); continue; }
 
-        const jobUrl = "https://www.linkedin.com/jobs/view/" + jobId;
-        await navigateTab(jobUrl);
-        botState.countJobs++;
-
-        // STEP 1: Analyze page + click Easy Apply
-        const step1 = await runInTab(TAB_clickEasyApply, [settings]);
-        console.log("[Bot] Step1:", step1?.status, "-", step1?.message?.substring(0, 100));
-
-        if (!step1 || step1.status !== "clicked") {
-          // Not clicked — handle the status
-          if (!step1) { botState.countCannotApply++; logResult("ERROR", "No response from tab", jobUrl); }
-          else if (step1.status === "blacklisted") { botState.countBlacklisted++; logResult("BLACKLISTED", step1.message, jobUrl); }
-          else if (step1.status === "already_applied") { botState.countAlreadyApplied++; logResult("ALREADY_APPLIED", step1.message, jobUrl); }
-          else { botState.countCannotApply++; logResult("CANNOT_APPLY", step1.message, jobUrl); }
-        } else {
-          // Easy Apply found — navigate to the apply URL directly
-          const label = step1.label || "";
-          const applyUrl = step1.applyUrl || "";
-          console.log("[Bot] Apply URL:", applyUrl?.substring(0, 120));
-
-          if (applyUrl && applyUrl.startsWith("http")) {
-            // Navigate to the apply page
-            await navigateTab(applyUrl);
-          } else {
-            // No URL — try clicking in the tab as fallback
-            await runInTab(() => {
-              const btn = document.querySelector("a[aria-label*='Easy Apply'], [aria-label*='Easy Apply']");
-              if (btn) btn.click();
-            });
-            await sleep(randomDelayMs(3000, 5000));
-          }
-
-          let applied = false;
-          let stuck = false;
-          for (let formStep = 0; formStep < 12; formStep++) {
-            // Run form step in the current tab (may be a new page after click)
-            const stepResult = await runInTab(TAB_handleFormStep, [settings]);
-            console.log("[Bot] FormStep", formStep, ":", stepResult?.action, stepResult?.formElements?.slice(0, 5)?.join(", ") || "");
-
-            if (!stepResult || stepResult.action === "stuck") {
-              // Try AI to answer unfilled fields
-              if (settings.useAi && settings.openaiApiKey) {
-                console.log("[Bot] Form stuck — trying AI...");
-                const unfilled = await runInTab(TAB_getUnfilledFields);
-                console.log("[Bot] Unfilled fields:", JSON.stringify(unfilled?.slice(0, 5)));
-
-                if (unfilled && unfilled.length > 0) {
-                  let aiFilled = 0;
-                  for (const field of unfilled) {
-                    const answer = await askOpenAI(
-                      settings.openaiApiKey,
-                      settings.openaiModel,
-                      settings.aiResumeContext || "",
-                      field.question,
-                      field.type,
-                      field.options
-                    );
-                    if (answer) {
-                      const filled = await runInTab(TAB_fillAiAnswer, [field.question, answer, field.type, field.selector]);
-                      if (filled) aiFilled++;
-                    }
-                  }
-                  console.log("[Bot] AI filled", aiFilled, "/", unfilled.length, "fields");
-                  if (aiFilled > 0) {
-                    // Retry the form step after AI filled fields
-                    await sleep(500);
-                    const retryResult = await runInTab(TAB_handleFormStep, [settings]);
-                    console.log("[Bot] Retry after AI:", retryResult?.action);
-                    if (retryResult && retryResult.action !== "stuck") {
-                      if (retryResult.action === "submit") {
-                        if (botState.dryRun) { logResult("DRY_RUN", label + " - DRY RUN (AI helped, would submit)", jobUrl); }
-                        else { botState.countApplied++; logResult("APPLIED", label + " - Applied (AI helped)!", jobUrl); }
-                        applied = true;
-                      }
-                      // continue/review — let the loop continue
-                      if (!applied) { await sleep(randomDelayMs(2000, 3500)); continue; }
-                      break;
-                    }
-                  }
-                }
-              }
-
-              // Still stuck after AI attempt (or AI not enabled)
-              const elements = stepResult?.formElements?.join(" | ") || "none";
-              const debug = stepResult?.debug || "";
-              console.log("[Bot] STUCK.", debug, "Elements:", elements);
-              if (botState.dryRun) {
-                logResult("DRY_RUN", label + " - DRY RUN (form reached step " + (formStep + 1) + ")", jobUrl);
-              } else {
-                botState.countCannotApply++;
-                logResult("CANNOT_APPLY", label + " - Form stuck at step " + (formStep + 1) + ". Elements: [" + elements + "]", jobUrl);
-              }
-              stuck = true;
-              break;
-            }
-
-            if (stepResult.action === "submit") {
-              if (botState.dryRun) {
-                logResult("DRY_RUN", label + " - DRY RUN (would submit)", jobUrl);
-              } else {
-                botState.countApplied++;
-                logResult("APPLIED", label + " - Applied!", jobUrl);
-              }
-              applied = true;
-              break;
-            }
-
-            // "continue" or "review" — wait for next step to load
-            await sleep(randomDelayMs(2000, 3500));
-          }
-
-          if (!applied && !stuck) {
-            botState.countCannotApply++;
-            logResult("CANNOT_APPLY", label + " - Too many form steps", jobUrl);
+        let rating = null;
+        if (aiEnabled(settings)) {
+          if (ratingsLeft-- <= 0) { logResult("CAP", "Rated the most jobs allowed per run. Raise it in the Search tab."); return; }
+          rating = (await rateJobs([job], settings))[job.id];
+          if (!rating || rating.score < minScore(settings)) {
+            skipJob(job, "LOW_MATCH", rating ? fitNote(rating) : "not rated");
+            continue;
           }
         }
 
-        broadcastStatus();
-        await saveResults();
+        // LinkedIn's own script intercepts clicks on the Easy Apply link, so open its address directly
+        const opened = /^https?:/.test(read.applyUrl);
+        if (opened) await navigateTab(read.applyUrl);
+        recordOutcome(job, await applyOnPage({ ...job, url: opened ? read.applyUrl : url }, settings, botState.dryRun, { formExpected: opened }), rating);
       }
     }
   }
 }
 
+/** The same job turns up in several searches. True if it was handled in this run or an earlier one. */
+function seenOnLinkedIn(jobId) {
+  return !!botState.done["linkedin_" + jobId] || botState.results.some((r) => r.url.endsWith("/jobs/view/" + jobId));
+}
+
 function stopBot() { botState.running = false; broadcastStatus(); }
 function pauseBot() { botState.paused = !botState.paused; broadcastStatus(); }
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (botState.running && tabId === botState.tabId) {
+    logResult("ERROR", "The bot's tab was closed, so it stopped.");
+    stopBot();
+  }
+});
+
+/** What the bot is doing right now, for the popup's badge and the toolbar icon. */
+function setActivity(activity, needsYou = false) {
+  Object.assign(botState, { activity, needsYou });
+  chrome.action.setBadgeText({ text: needsYou ? "!" : botState.running ? "ON" : "" });
+  chrome.action.setBadgeBackgroundColor({ color: needsYou ? "#d97706" : "#16a34a" });
+  broadcastStatus();
+}
 
 /* ───────── Logging ───────── */
 function logResult(type, message, url = "") {
@@ -924,6 +571,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       startBot().catch((e) => console.error("[Bot] startBot error:", e));
       sendResponse({ ok: true });
       break;
+    case "APPLY_PAGE":
+      applyToCurrentPage(msg.tabId).catch((e) => console.error("[Bot] applyToCurrentPage error:", e));
+      sendResponse({ ok: true });
+      break;
+    case "SUGGEST_SEARCH":
+      loadSettings().then(async (settings) => {
+        const plan = await getSearchPlan(settings);
+        sendResponse({ titles: plan.titles, levels: LEVEL_CHECKBOXES[plan.level] });
+      }).catch((e) => sendResponse({ error: e.message }));
+      break;
     case "STOP_BOT": stopBot(); sendResponse({ ok: true }); break;
     case "PAUSE_BOT": pauseBot(); sendResponse({ ok: true, paused: botState.paused }); break;
     case "GET_STATUS": sendResponse(getStatus()); break;
@@ -934,6 +591,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           countJobs: botState.countJobs, countApplied: botState.countApplied,
           countBlacklisted: botState.countBlacklisted, countAlreadyApplied: botState.countAlreadyApplied,
           countCannotApply: botState.countCannotApply, countSkipped: botState.countSkipped,
+          countNeedsYou: botState.countNeedsYou,
           durationMs: botState.startTime ? Date.now() - botState.startTime : 0,
         },
       });
@@ -949,7 +607,7 @@ function getStatus() {
     countJobs: botState.countJobs, countApplied: botState.countApplied,
     countBlacklisted: botState.countBlacklisted, countAlreadyApplied: botState.countAlreadyApplied,
     countCannotApply: botState.countCannotApply, countSkipped: botState.countSkipped,
-    currentUrlIndex: botState.currentUrlIndex, totalUrls: botState.urls.length,
+    countNeedsYou: botState.countNeedsYou, activity: botState.activity, needsYou: botState.needsYou,
     durationMs: botState.startTime ? Date.now() - botState.startTime : 0,
   };
 }
