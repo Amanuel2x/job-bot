@@ -24,21 +24,16 @@ def _pick_best_projects(job: dict) -> list[dict]:
 
 def generate_cover_letter(job: dict, api_key: str | None = None) -> str:
     """Generate a tailored cover letter for the given job."""
-    best_projects = _pick_best_projects(job)
-    project_bullets = "\n".join(
-        f"- {p['name']}: {p['description'][:150]}..." for p in best_projects
-    )
-
     if api_key and _HAS_ANTHROPIC:
         try:
-            return _ai_cover_letter(job, project_bullets, api_key)
+            return _ai_cover_letter(job, api_key)
         except Exception as e:
             print(f"  [CLAUDE] Cover letter failed, using the template: {e}")
-    return _template_cover_letter(job, best_projects)
+    return _template_cover_letter(job, _pick_best_projects(job))
 
 
-def _ai_cover_letter(job: dict, project_bullets: str, api_key: str) -> str:
-    rules = """Write a cover letter for a software engineering job. Follow these rules strictly:
+def _ai_cover_letter(job: dict, api_key: str) -> str:
+    rules = """Write a cover letter for the job below. Follow these rules strictly:
 
 - Do not use em-dashes or colons
 - Do not overuse adjectives or adverbs — cut them unless they add real information
@@ -47,29 +42,25 @@ def _ai_cover_letter(job: dict, project_bullets: str, api_key: str) -> str:
 - Sound like a real person, not a template
 - 3 short paragraphs, under 250 words total
 - Paragraph 1: Name the company and role directly, give one specific reason you want this particular company
-- Paragraph 2: Reference 2 projects or jobs from the resume by name, tie specific technical decisions to what the role needs
+- Paragraph 2: Reference 2 jobs or projects from the resume by name, tie specific things the applicant did to what the role needs
 - Paragraph 3: Short confident close with availability — no flattery
 - Do not include addresses or formal letter headers, just the body text"""
 
-    user = f"""Job: {job.get('title', 'Software Engineer Intern')} at {job.get('company', 'the company')}
-Job description: {job.get('description', '')[:4000]}
-
-Projects that look most relevant:
-{project_bullets}
-"""
+    user = f"""Job: {job.get('title', 'the role')} at {job.get('company', 'the company')}
+Job description: {job.get('description', '')[:4000]}"""
 
     return ask(rules, user, api_key=api_key)
 
 
 def _template_cover_letter(job: dict, projects: list[dict]) -> str:
     company = job.get("company", "your company")
-    title = job.get("title", "Software Engineering Intern")
+    title = job.get("title", "open")
     p1 = projects[0] if projects else None
     p2 = projects[1] if len(projects) > 1 else None
 
     body = f"""Hi {company} team,
 
-I'm a software engineering student applying for the {title} role. I build real products — full-stack SaaS platforms, native macOS apps, and Python automation systems — and I'm looking for an job where I can contribute immediately.
+I'm applying for the {title} role. {PROFILE['summary']}
 
 """
     if p1:
@@ -83,7 +74,7 @@ I'm a software engineering student applying for the {title} role. I build real p
         )
     body += f"""
 
-I'm available immediately and can work full-time. I'd love to bring this kind of initiative to {company}.
+I'm available immediately and can work full-time. I'd be glad to talk about how I can help {company}.
 
 Thanks for considering me,
 {PROFILE['name']}"""

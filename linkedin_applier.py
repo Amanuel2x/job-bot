@@ -1,5 +1,5 @@
 """
-LinkedIn Easy Apply bot — searches for CS/CE jobs and auto-applies.
+LinkedIn Easy Apply bot — searches for jobs that suit your resume and auto-applies.
 Uses your existing Chrome profile (you must be logged into LinkedIn).
 Close Chrome before running this.
 """
@@ -29,7 +29,10 @@ import requests
 
 load_dotenv()
 
-from resume_ai import answer_fields, best_option, resume_path
+from job_fit import rate_jobs, right_level, search_plan, title_match
+from matcher import MIN_FIT_SCORE, SEARCH_LOCATIONS
+from resume_ai import ai_enabled, answer_fields, best_option, resume_path
+from scraper import LINKEDIN_LEVELS
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -56,33 +59,6 @@ PROFILE = {
 }
 
 APPLIED_LOG = Path(__file__).parent / "linkedin_applied.json"
-
-# Search config — CS/CE jobs, Summer 2026, Easy Apply only
-SEARCH_QUERIES = [
-    "software engineer intern",
-    "software engineering intern",
-    "computer science intern",
-    "SWE intern",
-    "backend engineer intern",
-    "frontend engineer intern",
-    "full stack intern",
-    "data engineer intern",
-    "machine learning intern",
-]
-
-# LinkedIn search URL params
-SEARCH_PARAMS = {
-    "f_AL": "true",      # Easy Apply only
-    "f_E": "1",          # Experience: Job
-    "f_TPR": "r2592000", # Posted in last month
-    "sortBy": "DD",      # Newest first
-}
-
-# Locations to search
-SEARCH_LOCATIONS = [
-    ("San Francisco Bay Area", "90000084"),
-    ("United States", "103644278"),
-]
 
 MAX_APPLICATIONS = int(os.getenv("LINKEDIN_APPLY_LIMIT", "100"))
 MAX_PER_COMPANY = 3
@@ -376,6 +352,25 @@ def _fill_form_fields(driver, modal):
 # Easy Apply flow
 # ---------------------------------------------------------------------------
 
+def _is_good_fit(driver, card, job_id: str, title: str, company: str) -> bool:
+    """Open the job and have Claude compare its description with the resume."""
+    if not ai_enabled():
+        return title_match(title) >= 0.5
+    driver.execute_script("arguments[0].click();", card)
+    time.sleep(2)
+    description = driver.execute_script(
+        "const e = document.querySelector('#job-details, .jobs-description'); return e ? e.innerText : '';")
+    job = {"id": f"linkedin_easy_{job_id or title + company}", "title": title, "company": company,
+           "description": description}
+    rating = rate_jobs([job]).get(job["id"])
+    if not rating:
+        return False
+    if rating["score"] < MIN_FIT_SCORE:
+        print(f"  Skipping {company} — {title[:40]} ({rating['score']}): {rating['missing'] or rating['reason']}")
+        return False
+    return True
+
+
 def _apply_to_job(driver, job_card_el, job_id: str) -> str:
     """Click Easy Apply, fill multi-step form, submit. Returns status."""
     try:
@@ -537,11 +532,11 @@ def run_linkedin_apply(limit: int = MAX_APPLICATIONS):
     _telegram(f"LinkedIn Easy Apply bot starting. Target: {limit} applications.")
 
     try:
-        for query in SEARCH_QUERIES:
+        for query in search_plan()["queries"]:
             if counts["applied"] >= limit:
                 break
 
-            for loc_name, geo_id in SEARCH_LOCATIONS:
+            for loc_name in SEARCH_LOCATIONS:
                 if counts["applied"] >= limit:
                     break
 
@@ -550,9 +545,8 @@ def run_linkedin_apply(limit: int = MAX_APPLICATIONS):
                     f"https://www.linkedin.com/jobs/search/?"
                     f"keywords={query.replace(' ', '+')}"
                     f"&location={loc_name.replace(' ', '+')}"
-                    f"&geoId={geo_id}"
                     f"&f_AL=true"  # Easy Apply
-                    f"&f_E=1"     # Job
+                    f"&f_E={LINKEDIN_LEVELS[search_plan()['level']]}"
                     f"&f_TPR=r2592000"  # Last month
                     f"&sortBy=DD"  # Newest first
                 )
@@ -621,8 +615,7 @@ def run_linkedin_apply(limit: int = MAX_APPLICATIONS):
                             except Exception:
                                 pass
 
-                            # Skip if not intern
-                            if "intern" not in title.lower():
+                            if not right_level(title):
                                 continue
 
                             # Skip if already applied
@@ -639,6 +632,9 @@ def run_linkedin_apply(limit: int = MAX_APPLICATIONS):
 
                             # Per-company limit
                             if company_counts.get(company.lower(), 0) >= MAX_PER_COMPANY:
+                                continue
+
+                            if not _is_good_fit(driver, card, job_id, title, company):
                                 continue
 
                             print(f"\n  [{counts['applied']+1}] {company} — {title[:50]}")

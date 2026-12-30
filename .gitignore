@@ -6,6 +6,8 @@ applied.json
 linkedin_applied.json
 matches.json
 manual_queue.json
+search_profile.json
+fit_cache.json
 
 # Resume (personal)
 *.pdf

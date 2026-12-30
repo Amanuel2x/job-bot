@@ -70,8 +70,8 @@ Now it runs every night while you sleep and emails you what it did.
 ## What happens each run
 
 1. Scrapes SimplifyJobs (4,500+ listings), LinkedIn, Wellfound, and New Grad positions
-2. Filters to only Bay Area local, remote, or listings with housing/stipend
-3. Scores every listing against your skill profile
+2. Filters to your locations (`JOB_LOCATIONS` in `.env`)
+3. Rates every shortlisted listing against your resume and keeps the likely ones
 4. Opens the top 150 matches in your browser (they stay as tabs for you to review)
 5. Saves a cover letter for each one to manual_queue.json
 6. Emails a full report to amanuelalexabu@gmail.com

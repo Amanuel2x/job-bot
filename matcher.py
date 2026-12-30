@@ -1,26 +1,32 @@
 """
-Job matcher — scores each listing 0-100 against your profile.
-Also filters for housing/stipend and Bay Area local preferences.
+Job matcher — shortlists listings by title, skills and location, then has Claude rate how
+likely each one is to lead to an interview, based on your resume (see job_fit.py).
 """
 
 from __future__ import annotations
 import hashlib
-from profile import PROFILE
+import os
+import re
 
-prefs = PROFILE["preferences"]
-skills = PROFILE["skills"]
+from dotenv import load_dotenv
 
-ALL_SKILLS = set()
-for skill_group in skills.values():
-    for s in skill_group:
-        ALL_SKILLS.add(s.lower())
+from job_fit import rate_jobs, right_level, search_plan, title_match
+from resume_ai import ai_enabled
 
-# Canonical senior/degree-required role filter — shared with scrapers
-SENIOR_KEYWORDS = [
-    "senior", "staff", "principal", "lead ", "manager", "director",
-    "architect", "vp ", "vice president", "head of", "phd", "ph.d",
-    "5+ years", "7+ years", "10+ years", "3+ years experience",
-]
+load_dotenv()
+
+# Where you'd work, separated by semicolons: "Chicago, IL; Milwaukee, WI". "anywhere" = no limit.
+# Blank = Bay Area, plus elsewhere when housing or relocation is offered. Remote always counts.
+JOB_LOCATIONS = [l.strip() for l in os.getenv("JOB_LOCATIONS", "").split(";") if l.strip()]
+SEARCH_LOCATIONS = [
+    "United States" if l.lower() == "anywhere" else l for l in JOB_LOCATIONS
+] or ["San Francisco Bay Area", "United States"]
+
+# Below this, Claude thinks an interview is unlikely
+MIN_FIT_SCORE = int(os.getenv("MIN_FIT_SCORE", "60"))
+# Most listings to have Claude rate per run, best keyword matches first
+FIT_MAX_JOBS = int(os.getenv("FIT_MAX_JOBS", "200"))
+MAX_RATED_PER_COMPANY = 10
 
 BAY_AREA_KEYWORDS = [
     "san francisco", "sf", "bay area", "oakland", "berkeley", "san jose",
@@ -72,12 +78,6 @@ def stable_id(text: str) -> str:
     return hashlib.sha1(text.encode()).hexdigest()[:16]
 
 
-def is_entry_level(title: str) -> bool:
-    """Returns False for senior/staff/manager/degree-required roles."""
-    t = title.lower()
-    return not any(kw in t for kw in SENIOR_KEYWORDS)
-
-
 def _text(job: dict) -> str:
     return " ".join([
         job.get("title", ""),
@@ -90,7 +90,10 @@ def _text(job: dict) -> str:
 
 
 def is_bay_area(job: dict) -> bool:
+    """Local to you: in JOB_LOCATIONS if set, otherwise the Bay Area."""
     loc = job.get("location", "").lower()
+    if JOB_LOCATIONS:
+        return any(place.split(",")[0].lower() in loc for place in JOB_LOCATIONS)
     return any(kw in loc for kw in BAY_AREA_KEYWORDS)
 
 
@@ -120,6 +123,8 @@ def is_major_city_with_stipend(job: dict) -> bool:
 def passes_location_filter(job: dict) -> bool:
     if job.get("source") == "Handshake" and not job.get("location"):
         return True  # couldn't read the location; don't drop the job for that
+    if JOB_LOCATIONS:
+        return "anywhere" in [p.lower() for p in JOB_LOCATIONS] or is_bay_area(job) or is_remote(job)
     return (
         is_bay_area(job)
         or is_remote(job)
@@ -129,88 +134,82 @@ def passes_location_filter(job: dict) -> bool:
 
 
 def score_job(job: dict) -> tuple[int, list[str]]:
+    """Quick 0-100 keyword score, used to pick which jobs are worth a closer look."""
+    if not right_level(job.get("title", "")):
+        return 0, ["Wrong seniority"]
     text = _text(job)
-    title = job.get("title", "").lower()
-    source = job.get("source", "")
-    score = 0
     reasons = []
 
-    if not is_entry_level(title):
-        return 0, ["Excluded: senior/degree role"], False, False, False
+    title = title_match(job.get("title", ""))
+    if title:
+        reasons.append(f"Title match: {title:.0%}")
+    skills = [s for s in search_plan()["skills"] if re.search(rf"(?<!\w){re.escape(s.lower())}(?!\w)", text)]
+    if skills:
+        reasons.append(f"Skills: {', '.join(skills[:6])}")
+    if not title and not skills:
+        return 0, ["Unrelated to your resume"]
 
-    for bad in prefs["exclude_keywords"]:
-        if bad.lower() in text:
-            return 0, [f"Excluded: '{bad}'"], False, False, False
-
-    # Role match (up to 30 pts)
-    for role in prefs["roles"]:
-        if role.lower() in title:
-            score += 30
-            reasons.append(f"Title match: '{role}'")
-            break
-    else:
-        if "intern" in title and any(w in title for w in ["software", "engineer", "develop", "tech", "python", "react"]):
-            score += 20
-            reasons.append("Intern + tech keyword")
-        elif "intern" in title:
-            score += 10
-            reasons.append("Intern role")
-        elif source in ("SimplifyJobs", "NewGrad", "Handshake") and any(w in title for w in ["software", "engineer", "developer", "swe", "backend", "frontend", "fullstack", "full stack", "python", "data"]):
-            score += 25
-            reasons.append(f"SWE role: '{job.get('title', '')[:40]}'")
-        elif source in ("SimplifyJobs", "NewGrad"):
-            score += 10
-            reasons.append("Tech job listing")
-
-    # Skill match (up to 40 pts)
-    matched_skills = [s for s in ALL_SKILLS if s in text]
-    skill_score = min(40, len(matched_skills) * 4)
-    score += skill_score
-    if matched_skills:
-        reasons.append(f"Skills: {', '.join(sorted(matched_skills)[:6])}")
-
-    # Preferred keywords (up to 20 pts)
-    pref_matches = [kw for kw in prefs["preferred_keywords"] if kw.lower() in text]
-    score += min(20, len(pref_matches) * 3)
-    if pref_matches:
-        reasons.append(f"Keywords: {', '.join(pref_matches[:4])}")
-
-    # Location bonuses
-    bay = is_bay_area(job)
-    remote = is_remote(job)
-    housing = has_housing_or_stipend(job, text)
-
-    if bay:
+    score = round(title * 50) + min(30, len(skills) * 5)
+    if is_bay_area(job):
         score += 15
-        reasons.append("Bay Area local")
-    elif remote:
+        reasons.append("Local")
+    elif is_remote(job):
         score += 10
         reasons.append("Remote")
-
-    if housing:
-        score += 10
-        reasons.append("Housing/stipend offered")
-    elif is_major_city_with_stipend(job):
+    if has_housing_or_stipend(job, text):
         score += 5
-        reasons.append("Major city + known company (stipend likely)")
+        reasons.append("Housing/stipend likely")
+    return min(score, 100), reasons
 
-    return min(score, 100), reasons, bay, remote, housing
+
+def _shortlist(jobs: list[dict]) -> list[dict]:
+    """Best keyword matches, without letting one big employer take every slot."""
+    picked, per_company = [], {}
+    for job in jobs:
+        company = job.get("company", "").lower()
+        if per_company.get(company, 0) < MAX_RATED_PER_COMPANY:
+            per_company[company] = per_company.get(company, 0) + 1
+            picked.append(job)
+        if len(picked) == FIT_MAX_JOBS:
+            break
+    return picked
 
 
 def filter_and_rank(jobs: list[dict], min_score: int = 25) -> list[dict]:
+    """Jobs worth applying to, most likely first. match_score is Claude's rating when AI is on."""
     scored = []
     for job in jobs:
         if not passes_location_filter(job):
             continue
-        result = score_job(job)
-        score, reasons, bay, remote, housing = result
+        score, reasons = score_job(job)
         if score >= min_score:
-            job["match_score"] = score
+            job["match_score"] = job["keyword_score"] = score
             job["match_reasons"] = reasons
-            job["is_bay_area"] = bay
-            job["is_remote"] = remote
-            job["has_housing"] = housing
+            job["is_bay_area"] = is_bay_area(job)
+            job["is_remote"] = is_remote(job)
+            job["has_housing"] = has_housing_or_stipend(job)
             scored.append(job)
-
     scored.sort(key=lambda j: j["match_score"], reverse=True)
-    return scored
+
+    if not ai_enabled():
+        print("[WARN] ANTHROPIC_API_KEY is not set, so jobs are ranked by keywords only.")
+        return scored
+
+    shortlist = _shortlist(scored)
+    print(f"Rating {len(shortlist)} of {len(scored)} matching jobs against your resume...")
+    ratings = rate_jobs(shortlist)
+    if shortlist and not ratings:
+        print("[WARN] None could be rated, so jobs are ranked by keywords only.")
+        return scored
+
+    likely = []
+    for job in shortlist:
+        rating = ratings.get(job["id"])
+        if not rating or rating["score"] < MIN_FIT_SCORE:
+            continue
+        job["match_score"] = rating["score"]
+        job["match_reasons"] = [rating["reason"]] + ([f"Gap: {rating['missing']}"] if rating["missing"] else [])
+        likely.append(job)
+    likely.sort(key=lambda j: (j["match_score"], j["keyword_score"]), reverse=True)
+    print(f"{len(likely)} rated {MIN_FIT_SCORE}+ for your chances of an interview.")
+    return likely

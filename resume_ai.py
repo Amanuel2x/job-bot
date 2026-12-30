@@ -86,9 +86,20 @@ def load_resume_text() -> str:
 # System prompt
 # ---------------------------------------------------------------------------
 
-def _applicant_facts() -> str:
-    """Things application forms ask for that a resume doesn't say."""
+def _applicant_facts(demographics: bool = True) -> str:
+    """
+    Things application forms ask for that a resume doesn't say. Demographics are only for
+    answering form questions, never for deciding which jobs suit the applicant.
+    """
     env = os.getenv
+    personal = """
+- Gender: Male
+- Race/Ethnicity: Black or African American
+- Hispanic/Latino: No
+- Sexual Orientation: Straight / Heterosexual
+- Pronouns: He/Him
+- Disability: No
+- Veteran: No, not a protected veteran""" if demographics else ""
     return f"""
 - Full name: {env("FULL_NAME", "Amanuel Abu")}
 - Email: {env("EMAIL", "amanuelalexabu@gmail.com")}
@@ -96,14 +107,7 @@ def _applicant_facts() -> str:
 - Location: {env("LOCATION", "San Francisco, CA")}
 - LinkedIn: {env("LINKEDIN", "https://www.linkedin.com/in/amanuelabu")}
 - GitHub / Website / Portfolio: {env("GITHUB", "https://github.com/amanuel2x")}
-- GPA: {env("GPA", "3.5")}
-- Gender: Male
-- Race/Ethnicity: Black or African American
-- Hispanic/Latino: No
-- Sexual Orientation: Straight / Heterosexual
-- Pronouns: He/Him
-- Disability: No
-- Veteran: No, not a protected veteran
+- GPA: {env("GPA", "3.5")}{personal}
 - Work authorization: Yes, authorized to work in the US
 - Visa sponsorship needed: No
 - Available start date: {env("AVAILABLE_FROM", "June 2026")}
@@ -114,11 +118,11 @@ def _applicant_facts() -> str:
 """.strip()
 
 
-def build_system_prompt(instructions: str) -> str:
-    return f"""You are completing job applications on behalf of the applicant described below.
+def build_system_prompt(instructions: str, demographics: bool = True) -> str:
+    return f"""You are helping the applicant described below find and apply for jobs.
 
 <applicant_facts>
-{_applicant_facts()}
+{_applicant_facts(demographics)}
 </applicant_facts>
 
 <resume>
@@ -162,7 +166,8 @@ def _client(api_key: str):
     return anthropic.Anthropic(api_key=api_key)
 
 
-def ask(instructions: str, user: str, schema: dict | None = None, api_key: str | None = None) -> str:
+def ask(instructions: str, user: str, schema: dict | None = None, api_key: str | None = None,
+        demographics: bool = True) -> str:
     """One request with the resume in the system prompt. Returns the reply text."""
     extra = {"output_config": {"format": {"type": "json_schema", "schema": schema}}} if schema else {}
     response = _client(api_key or os.environ["ANTHROPIC_API_KEY"]).messages.create(
@@ -171,7 +176,7 @@ def ask(instructions: str, user: str, schema: dict | None = None, api_key: str |
         # Same prefix for every question in a run, so it can be served from the prompt cache
         system=[{
             "type": "text",
-            "text": build_system_prompt(instructions),
+            "text": build_system_prompt(instructions, demographics),
             "cache_control": {"type": "ephemeral"},
         }],
         messages=[{"role": "user", "content": user}],

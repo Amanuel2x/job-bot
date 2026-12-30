@@ -4,12 +4,13 @@ Targets Greenhouse, Lever, and Workday — the three platforms
 that cover the majority of tech job postings.
 """
 
+import html
 import requests
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup
 from rich.console import Console
-from matcher import HEADERS, is_entry_level, stable_id
+from job_fit import right_level, search_plan
+from matcher import HEADERS, stable_id
 
 console = Console()
 
@@ -91,31 +92,6 @@ WORKDAY_COMPANIES = [
     ("boeing", "https://boeing.wd1.myworkdayjobs.com/wday/cxs/EXTERNAL_CAREERS/jobs"),
 ]
 
-WORKDAY_PAYLOAD = {
-    "appliedFacets": {},
-    "limit": 20,
-    "offset": 0,
-    "searchText": "software intern",
-}
-
-INTERN_KEYWORDS = [
-    "intern", "job", "co-op", "coop", "new grad", "university",
-    "student", "early career",
-]
-
-SWE_KEYWORDS = [
-    "software engineer", "software developer", "swe", "backend engineer",
-    "frontend engineer", "full stack", "fullstack", "python", "data engineer",
-]
-
-
-def _is_intern_role(title: str) -> bool:
-    if not is_entry_level(title):
-        return False
-    t = title.lower()
-    return any(kw in t for kw in INTERN_KEYWORDS) or any(kw in t for kw in SWE_KEYWORDS)
-
-
 def fetch_greenhouse(company_slug: str, company_name: str) -> list[dict]:
     url = f"https://boards-api.greenhouse.io/v1/boards/{company_slug}/jobs?content=true"
     try:
@@ -125,7 +101,7 @@ def fetch_greenhouse(company_slug: str, company_name: str) -> list[dict]:
         jobs = []
         for job in r.json().get("jobs", []):
             title = job.get("title", "")
-            if not _is_intern_role(title):
+            if not right_level(title):
                 continue
             location = job.get("location", {}).get("name", "")
             apply_url = job.get("absolute_url", "")
@@ -137,7 +113,7 @@ def fetch_greenhouse(company_slug: str, company_name: str) -> list[dict]:
                 "location": location,
                 "url": apply_url,
                 "date_posted": job.get("updated_at", ""),
-                "description": BeautifulSoup(job.get("content", ""), "html.parser").get_text()[:500],
+                "description": BeautifulSoup(html.unescape(job.get("content", "")), "html.parser").get_text(" ", strip=True)[:4000],
                 "apply_url": apply_url,
                 "is_remote": "remote" in location.lower(),
                 "sponsorship": "",
@@ -157,7 +133,7 @@ def fetch_lever(company_slug: str, company_name: str) -> list[dict]:
         jobs = []
         for job in r.json():
             title = job.get("text", "")
-            if not _is_intern_role(title):
+            if not right_level(title):
                 continue
             categories = job.get("categories", {})
             location = categories.get("location", categories.get("office", ""))
@@ -170,7 +146,7 @@ def fetch_lever(company_slug: str, company_name: str) -> list[dict]:
                 "location": location,
                 "url": apply_url,
                 "date_posted": "",
-                "description": job.get("descriptionPlain", "")[:500],
+                "description": job.get("descriptionPlain", "")[:4000],
                 "apply_url": apply_url,
                 "is_remote": "remote" in location.lower(),
                 "sponsorship": "",
@@ -182,8 +158,17 @@ def fetch_lever(company_slug: str, company_name: str) -> list[dict]:
 
 
 def fetch_workday(company: str, api_url: str) -> list[dict]:
+    jobs = {}
+    for query in search_plan()["queries"][:4]:
+        for job in _search_workday(company, api_url, query):
+            jobs[job["id"]] = job
+    return list(jobs.values())
+
+
+def _search_workday(company: str, api_url: str, query: str) -> list[dict]:
+    payload = {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": query}
     try:
-        r = requests.post(api_url, json=WORKDAY_PAYLOAD, headers={
+        r = requests.post(api_url, json=payload, headers={
             **HEADERS,
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -193,7 +178,7 @@ def fetch_workday(company: str, api_url: str) -> list[dict]:
         jobs = []
         for job in r.json().get("jobPostings", []):
             title = job.get("title", "")
-            if not _is_intern_role(title):
+            if not right_level(title):
                 continue
             external_path = job.get("externalPath", "")
             base = api_url.split("/wday/")[0] if "/wday/" in api_url else ""
@@ -207,7 +192,7 @@ def fetch_workday(company: str, api_url: str) -> list[dict]:
                 "location": location_raw,
                 "url": apply_url,
                 "date_posted": job.get("postedOn", ""),
-                "description": job.get("jobDescription", "")[:500],
+                "description": job.get("jobDescription", "")[:4000],
                 "apply_url": apply_url,
                 "is_remote": "remote" in location_raw.lower(),
                 "sponsorship": "",
@@ -230,14 +215,14 @@ def _fetch_parallel(fetch_fn, companies: list, workers: int = 8) -> list[dict]:
 def fetch_all_greenhouse() -> list[dict]:
     console.print("[cyan]Fetching Greenhouse companies...[/cyan]")
     jobs = _fetch_parallel(fetch_greenhouse, GREENHOUSE_COMPANIES)
-    console.print(f"[green]Greenhouse: {len(jobs)} intern listings[/green]")
+    console.print(f"[green]Greenhouse: {len(jobs)} listings[/green]")
     return jobs
 
 
 def fetch_all_lever() -> list[dict]:
     console.print("[cyan]Fetching Lever companies...[/cyan]")
     jobs = _fetch_parallel(fetch_lever, LEVER_COMPANIES)
-    console.print(f"[green]Lever: {len(jobs)} intern listings[/green]")
+    console.print(f"[green]Lever: {len(jobs)} listings[/green]")
     return jobs
 
 
@@ -248,7 +233,7 @@ def fetch_all_workday() -> list[dict]:
         futures = {pool.submit(fetch_workday, company, url): company for company, url in WORKDAY_COMPANIES}
         for future in as_completed(futures):
             jobs.extend(future.result())
-    console.print(f"[green]Workday: {len(jobs)} intern listings[/green]")
+    console.print(f"[green]Workday: {len(jobs)} listings[/green]")
     return jobs
 
 

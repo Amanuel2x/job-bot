@@ -5,6 +5,7 @@ Job Bot
 Usage:
   python main.py                   # Full run: scrape → match → apply → email digest
   python main.py --auto            # Scrape, then fill and submit applications on every platform
+  python main.py --plan            # Show which jobs your resume will be used to search for
   python main.py --dry-run         # See matches without opening any links
   python main.py --scrape-only     # Scrape and save matches.json, stop there
   python main.py --apply-only      # Apply from existing matches.json
@@ -49,11 +50,12 @@ def print_matches_table(jobs: list[dict]):
     table.add_column("Title", width=30)
     table.add_column("Location", width=18)
     table.add_column("Flags", width=20)
+    table.add_column("Why", width=40)
 
     for i, job in enumerate(jobs[:100], 1):
         flags = []
         if job.get("is_bay_area"):
-            flags.append("[green]Bay Area[/green]")
+            flags.append("[green]Local[/green]")
         elif job.get("is_remote"):
             flags.append("[blue]Remote[/blue]")
         if job.get("has_housing"):
@@ -65,6 +67,7 @@ def print_matches_table(jobs: list[dict]):
             job.get("title", "")[:30],
             job.get("location", "")[:18],
             " ".join(flags),
+            "; ".join(job.get("match_reasons", [])),
         )
     console.print(table)
 
@@ -88,6 +91,7 @@ def main():
     parser = argparse.ArgumentParser(description="Job Bot")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--auto", action="store_true", help="fill and submit forms instead of opening tabs")
+    parser.add_argument("--plan", action="store_true", help="show what your resume will be used to search for")
     parser.add_argument("--scrape-only", action="store_true")
     parser.add_argument("--apply-only", action="store_true")
     parser.add_argument("--email-only", action="store_true")
@@ -98,6 +102,12 @@ def main():
 
     if args.report:
         print_report()
+        return
+
+    if args.plan:
+        from job_fit import PLAN_FILE, search_plan
+        console.print_json(data=search_plan())
+        console.print(f"[dim]Edit {PLAN_FILE.name} to change it, or set JOB_TYPES in .env[/dim]")
         return
 
     if args.email_only:
@@ -146,7 +156,7 @@ def main():
     remote = sum(1 for j in matched if j.get("is_remote"))
     housing = sum(1 for j in matched if j.get("has_housing"))
 
-    console.print(f"\n[bold green]{len(matched)} matched[/bold green]  |  {bay} Bay Area  |  {remote} Remote  |  {housing} with housing/stipend")
+    console.print(f"\n[bold green]{len(matched)} matched[/bold green]  |  {bay} local  |  {remote} Remote  |  {housing} with housing/stipend")
 
     MATCHES_FILE.write_text(json.dumps(matched, indent=2))
     console.print(f"Saved to matches.json\n")

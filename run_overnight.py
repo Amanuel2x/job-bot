@@ -23,7 +23,11 @@ MATCHES_AGE_HOURS = 12  # rescrape if matches.json is older than this
 def _matches_are_fresh() -> bool:
     if not MATCHES_FILE.exists():
         return False
-    age_hours = (Path(MATCHES_FILE).stat().st_mtime - 0) / 3600
+    # A new resume or new settings mean different matches
+    from resume_ai import resume_path
+    for source in (resume_path(), Path(__file__).parent / ".env"):
+        if source.exists() and source.stat().st_mtime > MATCHES_FILE.stat().st_mtime:
+            return False
     import time as _t
     age_hours = (_t.time() - MATCHES_FILE.stat().st_mtime) / 3600
     return age_hours < MATCHES_AGE_HOURS
@@ -59,7 +63,7 @@ def main():
         remote = sum(1 for j in matched if j.get("is_remote"))
         housing = sum(1 for j in matched if j.get("has_housing"))
 
-        console.print(f"\n[bold green]{len(matched)} matched[/bold green]  |  {bay} Bay Area  |  {remote} Remote  |  {housing} with housing")
+        console.print(f"\n[bold green]{len(matched)} matched[/bold green]  |  {bay} local  |  {remote} Remote  |  {housing} with housing")
         MATCHES_FILE.write_text(json.dumps(matched, indent=2))
         console.print(f"Saved to matches.json\n")
 

@@ -1,10 +1,10 @@
 # Job Bot
 
-Finds software engineering jobs you're qualified for and mass-applies. Two components work together:
+Reads your resume, finds the jobs in any field you're most likely to get an interview for, and applies. Two components work together:
 
 | Component | What it does |
 |-----------|-------------|
-| **Python bot** (`/`) | Scrapes job listings, scores them against your profile, and opens the top matches in your browser |
+| **Python bot** (`/`) | Scrapes job listings, rates them against your resume, and opens the top matches in your browser |
 | **Chrome extension** (`EasyApplyJobsBot/extension/`) | Sits in your browser and auto-fills + submits LinkedIn Easy Apply forms |
 
 ---
@@ -40,16 +40,21 @@ Open `.env` and fill in:
 | `ANTHROPIC_API_KEY` | Claude API key for answering application questions and writing cover letters — get one at [console.anthropic.com](https://console.anthropic.com) |
 | `TELEGRAM_BOT_TOKEN` | (Optional) Telegram bot token for run notifications |
 | `TELEGRAM_CHAT_ID` | (Optional) Your Telegram chat ID |
-| `MIN_MATCH_SCORE` | Minimum score to apply — 25 = broad, 40 = focused |
+| `JOB_TYPES` | (Optional) Kinds of jobs you want, e.g. `barista, retail associate`. Blank = decide from your resume |
+| `JOB_LOCATIONS` | (Optional) Where you'd work, e.g. `Chicago, IL; Milwaukee, WI` |
+| `MIN_FIT_SCORE` | How likely an interview must be to apply, 0-100 (default: 60) |
+| `MIN_MATCH_SCORE` | Minimum keyword score for a job to be considered at all (default: 25) |
 | `APPLY_LIMIT_PER_RUN` | Max tabs to open per run (default: 150) |
 
-### 3. Edit your profile
+### 3. Edit your profile (only needed without an API key)
 
-Open `profile.py` and update your name, school, skills, and preferred locations. Projects and skills are pre-filled — adjust to match your resume.
+With `ANTHROPIC_API_KEY` set, the job search comes from your resume. Without it, the bot falls back to the roles and skills in `profile.py`.
 
 ### 4. Add your resume
 
 Drop your resume as `resume.pdf` in the project root.
+
+Then check what the bot will look for: `python main.py --plan`. To change it, edit `search_profile.json` or set `JOB_TYPES`.
 
 ### 5. (Optional) Telegram notifications
 
@@ -187,18 +192,20 @@ Results are logged in the **Results tab** and can be exported as CSV or JSON.
 
 ## How the Python Bot Works
 
-1. **Scraper** (`scraper.py`) pulls from:
-   - [SimplifyJobs GitHub repo](https://github.com/SimplifyJobs/Summer2025-Internships) — 4,500+ community-maintained listings
-   - LinkedIn public job search
-   - Indeed (currently 403'd, included for future use)
+1. **Search plan** (`job_fit.py`): Claude reads your resume and picks job titles, searches and a
+   seniority level, in any field. Saved in `search_profile.json`.
 
-2. **Matcher** (`matcher.py`) scores each listing 0–100:
-   - Role title match (+30)
-   - Skill keyword overlap (+40 max)
-   - Preferred tech keywords (+20 max)
-   - Remote bonus (+10)
+2. **Scrapers** (`scraper.py`, `scraper_platforms.py`, `handshake.py`) look for those jobs on
+   Handshake, LinkedIn, The Muse, Wellfound, Greenhouse, Lever and Workday company boards,
+   SimplifyJobs (tech only), and Adzuna if you add its free key. Adzuna has by far the most
+   retail, food, healthcare and trades jobs, so add it if you want those.
 
-3. **Applier** (`applier.py`) opens the top N jobs in your browser:
+3. **Matcher** (`matcher.py`) shortlists by title, skills and location. Claude then compares each
+   shortlisted posting's requirements with your resume and rates your chance of an interview from
+   0 to 100. Jobs under `MIN_FIT_SCORE` are dropped and the rest are sorted best first. The rating
+   is an estimate from the posting's text, not a prediction based on hiring data.
+
+4. **Applier** (`applier.py`) opens the top N jobs in your browser:
    - SimplifyJobs links work great with the [Simplify extension](https://simplify.jobs) for 1-click autofill
    - All applications logged to `applied.json` — no duplicate applies
 
@@ -209,9 +216,10 @@ Results are logged in the **Results tab** and can be exported as CSV or JSON.
 | File | Purpose |
 |------|---------|
 | `resume_ai.py` | Reads your resume and builds the system prompt for every Claude request |
+| `job_fit.py` | Turns your resume into a job search and rates your chances for each job |
 | `universal_applier.py` | Fills application forms on any site |
 | `handshake.py` | Handshake login and job search |
-| `profile.py` | Your skills, projects, preferences — edit this |
+| `profile.py` | Skills and roles used when there's no API key |
 | `.env` | Personal info + API keys — never committed |
 | `matches.json` | Latest scored job listings |
 | `applied.json` | Log of every job applied to |
@@ -226,6 +234,6 @@ Results are logged in the **Results tab** and can be exported as CSV or JSON.
 ## Tips
 
 - Install [Simplify](https://simplify.jobs) alongside this — it autofills applications from your resume. Combined with the Python bot opening tabs, you can cover 50+ jobs in an hour.
-- Use `MIN_MATCH_SCORE=25` for quantity, `40` for quality.
+- Use `MIN_FIT_SCORE=50` for quantity, `75` for only your best chances.
 - The extension's Dry Run mode is useful for verifying form-fill behavior before committing to real submissions.
 - The bot never applies to the same job twice — `applied.json` and `linkedin_applied.json` track everything.

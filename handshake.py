@@ -13,11 +13,13 @@ import re
 import time
 from urllib.parse import quote_plus
 
+from job_fit import search_plan
 from universal_applier import _body_text, needs_login, wait_for_human
 
 # Some schools use their own address, e.g. https://sfsu.joinhandshake.com
 BASE_URL = os.getenv("HANDSHAKE_URL", "https://app.joinhandshake.com").rstrip("/")
-QUERIES = [q.strip() for q in os.getenv("HANDSHAKE_QUERIES", "software engineer intern").split(",") if q.strip()]
+# Blank = decide from the resume
+QUERIES = [q.strip() for q in os.getenv("HANDSHAKE_QUERIES", "").split(",") if q.strip()]
 MAX_JOBS = int(os.getenv("HANDSHAKE_MAX_JOBS", "50"))
 PAGES_PER_QUERY = 3
 LOGIN_WAIT_SECONDS = 300
@@ -76,7 +78,7 @@ def fetch_handshake_jobs(driver, known_ids: set[str] = frozenset()) -> list[dict
         print("Handshake: not logged in, skipping. Run: python auto_applier.py --login handshake")
         return []
     ids: list[str] = []
-    for query in QUERIES:
+    for query in QUERIES or search_plan()["queries"]:
         for page in range(1, PAGES_PER_QUERY + 1):
             driver.get(f"{BASE_URL}/job-search?query={quote_plus(query)}&per_page=25&page={page}")
             time.sleep(3)

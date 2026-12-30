@@ -982,8 +982,8 @@ SKIP_DOMAINS = {"linkedin.com"} | {
     d.strip().lower() for d in os.getenv("SKIP_DOMAINS", "").split(",") if d.strip()
 }
 
-# Only apply to jobs whose title contains one of these. "*" applies to every match.
-TITLE_KEYWORDS = [k.strip().lower() for k in os.getenv("TITLE_KEYWORDS", "intern").split(",") if k.strip()]
+# Optional extra limit: only apply to titles containing one of these. Blank or "*" = every match.
+TITLE_KEYWORDS = [k.strip().lower() for k in os.getenv("TITLE_KEYWORDS", "").split(",") if k.strip()]
 
 
 def _is_skippable(url: str) -> bool:
@@ -1114,7 +1114,7 @@ def run_auto_apply(limit: int = APPLY_LIMIT, dry_run: bool = DRY_RUN):
 
     def _wanted_title(job):
         title = job.get("title", "").lower()
-        return "*" in TITLE_KEYWORDS or any(k in title for k in TITLE_KEYWORDS)
+        return not TITLE_KEYWORDS or "*" in TITLE_KEYWORDS or any(k in title for k in TITLE_KEYWORDS)
 
     eligible = [
         j for j in jobs
